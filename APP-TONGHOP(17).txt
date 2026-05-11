@@ -1,0 +1,3305 @@
+var vietnam34 = ee.FeatureCollection("projects/ee-lopmaybay/assets/Vietnam_phuongxa34"),
+    haiphong34 = ee.FeatureCollection("projects/ee-lopmaybay/assets/Haiphong_phuongxa_34");
+// =====================================================================
+// SUPER APP: REMOTE SENSING ECOSYSTEM - MODULE CORE (REGION & DATA)
+// =====================================================================
+
+// Biến toàn cục
+var global_ROI = null;
+var global_CombinedImage = null;
+var global_Collection = null; // Lưu trữ Collection thay vì chỉ 1 ảnh
+var global_FinalFeatureImage = null; // Layer kết quả cuối cùng chứa tất cả các band
+
+// Bảng điều khiển Console Log thu nhỏ
+var logPanel = ui.Panel({style: {height: '150px', border: '1px solid #aaa', padding: '5px', backgroundColor: '#000000'}});
+function addLog(msg) {
+  var time = new Date().toLocaleTimeString();
+  logPanel.add(ui.Label('[' + time + '] ' + msg, {fontSize: '11px', color: '#00FF00', backgroundColor: '#000000', margin: '2px 0'}));
+}
+
+// =====================================================================
+// HỆ THỐNG ĐỒNG BỘ HÓA BANDS (HARMONIZATION) CHO ĐA NGUỒN VỆ TINH
+// =====================================================================
+
+// CHUẨN QUANG HỌC: TUYỆT ĐỐI KHÔNG CÓ VV, VH Ở ĐÂY
+var OPTICAL_BANDS = ['BLUE', 'GREEN', 'RED', 'NIR', 'SWIR1', 'SWIR2', 'B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B8A', 'B09', 'B10', 'B11', 'B12', 'TEMP'];
+
+// Hàm ép khuôn: Lấy lại toàn bộ thuộc tính (đặc biệt là system:time_start) từ ảnh gốc truyền sang
+function forceOpticalBands(img, rawImg) {
+  // ЭПИЧЕСКОЕ ИСПРАВЛЕНИЕ: Принудительно приводим маску и само изображение к единому стандарту Float
+  var dummy = ee.Image.constant(ee.List.repeat(0, OPTICAL_BANDS.length)).rename(OPTICAL_BANDS).mask(0).toFloat();
+  return dummy.addBands(img.toFloat(), null, true) 
+              .copyProperties(rawImg, rawImg.propertyNames()) // Kế thừa toàn bộ Metadata
+              .set('system:time_start', rawImg.get('system:time_start')); // Chốt chặt mốc thời gian
+}
+function prepSentinel2(roi, start, end, cloudThresh) {
+  var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterBounds(roi).filterDate(start, end).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', cloudThresh));
+  var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED').filterBounds(roi).filterDate(start, end);
+  return s2.linkCollection(csPlus, ['cs_cdf']).map(function(img) {
+    var mask = img.select('cs_cdf').gte(0.9); 
+    var opt = img.select(
+      ['B1','B2','B3','B4','B5','B6','B7','B8','B8A','B9','B11','B12'],
+      ['B01','B02','B03','B04','B05','B06','B07','B08','B8A','B09','B11','B12']
+    ).divide(10000);
+    
+    var stdBands = opt.select(['B02','B03','B04','B08','B11','B12'], ['BLUE','GREEN','RED','NIR','SWIR1','SWIR2']);
+    var combined = stdBands.addBands(opt).updateMask(mask).set('CLOUD', img.get('CLOUDY_PIXEL_PERCENTAGE')).set('source', 'S2');
+    
+    // Truyền 'img' gốc vào tham số thứ 2 để copy thuộc tính thời gian
+    return forceOpticalBands(combined, img); 
+  });
+}
+
+function prepLandsat89(roi, start, end, cloudThresh) {
+  var l8 = ee.ImageCollection("LANDSAT/LC08/C02/T1_L2");
+  var l9 = ee.ImageCollection("LANDSAT/LC09/C02/T1_L2");
+  return l8.merge(l9).filterBounds(roi).filterDate(start, end).filter(ee.Filter.lt('CLOUD_COVER', cloudThresh))
+           .map(function(img) {
+              var mask = img.select('QA_PIXEL').bitwiseAnd(1<<4).eq(0).and(img.select('QA_PIXEL').bitwiseAnd(1<<3).eq(0));
+              var opt = img.select(
+                ['SR_B1','SR_B2','SR_B3','SR_B4','SR_B5','SR_B6','SR_B7'],
+                ['B01',  'B02',  'B03',  'B04',  'B08',  'B11',  'B12'] 
+              ).multiply(0.0000275).add(-0.2);
+              
+              var temp = img.select('ST_B10').multiply(0.00341802).add(149.0).subtract(273.15).rename('TEMP');
+              var stdBands = opt.select(['B02','B03','B04','B08','B11','B12'], ['BLUE','GREEN','RED','NIR','SWIR1','SWIR2']);
+              
+              var combined = stdBands.addBands(opt).addBands(temp).updateMask(mask).set('CLOUD', img.get('CLOUD_COVER')).set('source', 'L89');
+              
+              // Truyền 'img' gốc vào tham số thứ 2 để copy thuộc tính thời gian
+              return forceOpticalBands(combined, img); 
+           });
+}
+
+function prepLandsat5(roi, start, end, cloudThresh) {
+  return ee.ImageCollection("LANDSAT/LT05/C02/T1_L2").filterBounds(roi).filterDate(start, end).filter(ee.Filter.lt('CLOUD_COVER', cloudThresh))
+           .map(function(img) {
+              var mask = img.select('QA_PIXEL').bitwiseAnd(1<<4).eq(0).and(img.select('QA_PIXEL').bitwiseAnd(1<<3).eq(0));
+              var opt = img.select(
+                ['SR_B1','SR_B2','SR_B3','SR_B4','SR_B5','SR_B7'],
+                ['B02',  'B03',  'B04',  'B08',  'B11',  'B12']
+              ).multiply(0.0000275).add(-0.2);
+              
+              var temp = img.select('ST_B6').multiply(0.00341802).add(149.0).subtract(273.15).rename('TEMP');
+              var stdBands = opt.select(['B02','B03','B04','B08','B11','B12'], ['BLUE','GREEN','RED','NIR','SWIR1','SWIR2']);
+              
+              var combined = stdBands.addBands(opt).addBands(temp).updateMask(mask).set('CLOUD', img.get('CLOUD_COVER')).set('source', 'L5');
+              
+              // Truyền 'img' gốc vào tham số thứ 2 để copy thuộc tính thời gian
+              return forceOpticalBands(combined, img); 
+           });
+}
+
+function prepSentinel1(roi, start, end) {
+  return ee.ImageCollection('COPERNICUS/S1_GRD').filterBounds(roi).filterDate(start, end)
+           .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+           .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+           .filter(ee.Filter.eq('instrumentMode', 'IW'))
+           .map(function(img) { 
+             return img.select(['VV', 'VH']).set('CLOUD', 0).set('source', 'S1')
+                       .copyProperties(img, img.propertyNames()) // Bảo toàn ngày giờ
+                       .set('system:time_start', img.get('system:time_start')); 
+           });
+}
+// HÀM NỘI SUY KHOẢNG TRỐNG (GAP-FILLING) - TỐI ƯU HÓA CHỐNG TRÀN RAM
+function interpolateGaps(collection, roi) {
+  // CHỈ TÍNH GLOBAL MEDIAN 1 LẦN DUY NHẤT Ở NGOÀI VÒNG LẶP
+  var globalMedian = collection.median();
+  
+  return collection.map(function(img) {
+    // Đắp lớp trung vị của toàn thời gian vào những pixel bị rỗng (mây)
+    return img.unmask(globalMedian).copyProperties(img, img.propertyNames());
+  });
+}
+// Функция для подсчета чистых наблюдений (Clear Count) - УНИВЕРСАЛЬНАЯ
+function getClearCount(col) {
+  return col.map(function(img) {
+    // Выбираем самый первый канал снимка (индекс 0), независимо от того, оптика это или радар.
+    return img.select([0]).mask().rename('clear_count');
+  }).sum();
+}
+// HÀM KHÔNG GIAN ĐỘNG: Tự động gộp Vùng nghiên cứu và Vùng lấy mẫu (nếu có)
+function getWorkingGeom() {
+  if (!global_ROI) return null;
+  var geom = global_ROI.geometry();
+  // Nếu có mẫu Training, mở rộng ranh giới để bao trùm mẫu
+  if (typeof global_SampleData !== 'undefined' && global_SampleData !== null) {
+    geom = geom.union(global_SampleData.geometry(), 10); 
+  }
+  // Nếu có mẫu Validation, mở rộng ranh giới để bao trùm mẫu
+  if (typeof global_ValData !== 'undefined' && global_ValData !== null) {
+    geom = geom.union(global_ValData.geometry(), 10);
+  }
+  return geom;
+}
+//=====================================================================
+// KHUNG GIAO DIỆN CHÍNH & NÚT ẨN HIỆN
+// =====================================================================
+Map.setOptions('HYBRID');
+var mainPanel = ui.Panel({style: {width: '420px', maxHeight: '95%', padding: '10px'}});
+ui.root.insert(0, mainPanel);
+
+var toggleBtn = ui.Button({
+  label: '👁️ Скрыть/Показать панель управления',
+  style: {position: 'top-center', color: '#1A73E8', fontWeight: 'bold'},
+  onClick: function() { mainPanel.style().set('shown', !mainPanel.style().get('shown')); }
+});
+Map.add(toggleBtn);
+
+mainPanel.add(ui.Label('ПЛАТФОРМА ПРОСТРАНСТВЕННО-ВРЕМЕННОГО АНАЛИЗА СПУТНИКОВЫХ СНИМКОВ', {fontWeight: 'bold', fontSize: '16px', color: '#1A73E8'}));
+// =====================================================================
+// 0. ЗАГРУЗКА ВНЕШНИХ ДАННЫХ (EXTERNAL ASSETS)
+// =====================================================================
+var pnlAssetLoader = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#fdf2e9'}});
+pnlAssetLoader.add(ui.Label('0. ЗАГРУЗКА ВНЕШНИХ ДАННЫХ (EXTERNAL ASSETS)', {fontWeight: 'bold', color: '#d35400'}));
+
+var txtGlobalAsset = ui.Textbox({placeholder: 'Введите ссылку на Image, ImageCollection или Feature...', style: {stretch: 'horizontal'}});
+var btnGlobalLoad = ui.Button({
+  label: '🚀 Загрузить на карту',
+  style: {color: 'black', backgroundColor: '#ecf0f1'},
+  onClick: function() {
+    var path = txtGlobalAsset.getValue();
+    if(!path) return alert('Пожалуйста, введите путь к данным (Asset ID)!');
+    
+    addLog('⏳ Проверка типа Asset на сервере...');
+    
+    ee.data.getAsset(path, function(assetInfo, err) {
+      if (err) {
+        alert('❌ Ошибка: Невозможно загрузить Asset. Проверьте ID или права доступа.');
+        return addLog('❌ Ошибка Asset: ' + err);
+      }
+      
+      // SỬA LỖI TẠI ĐÂY: Ép toàn bộ kiểu trả về thành CHỮ IN HOA để so sánh không bị trượt
+      var type = String(assetInfo.type).toUpperCase();
+      var layerName = 'Asset_' + path.split('/').pop();
+      
+      if (type === 'IMAGE') {
+        Map.addLayer(ee.Image(path), {}, layerName);
+        addLog('✔️ Одиночный снимок (IMAGE) загружен: ' + layerName);
+      } 
+      else if (type === 'IMAGE_COLLECTION' || type === 'IMAGECOLLECTION') {
+        Map.addLayer(ee.ImageCollection(path), {}, layerName);
+        addLog('✔️ Коллекция (IMAGE_COLLECTION) загружена: ' + layerName);
+      } 
+      else if (type === 'FEATURE_COLLECTION' || type === 'FEATURECOLLECTION' || type === 'TABLE') {
+        Map.addLayer(ee.FeatureCollection(path), {color: 'orange'}, layerName);
+        addLog('✔️ Векторные данные (FEATURE_COLLECTION) загружены: ' + layerName);
+      } 
+      else {
+        addLog('❌ Неподдерживаемый тип Asset: ' + assetInfo.type);
+      }
+    });
+  }
+});
+
+
+pnlAssetLoader.add(ui.Panel([txtGlobalAsset, btnGlobalLoad], ui.Panel.Layout.Flow('horizontal')));
+// Nếu bạn đã có lệnh add vào mainPanel ở cuối file thì giữ nguyên:
+mainPanel.add(pnlAssetLoader);
+
+// =====================================================================
+// MODULE 1: ВЫБОР И ФИКСАЦИЯ ОБЛАСТИ ИССЛЕДОВАНИЯ (ROI)
+// =====================================================================
+var mod1 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#f0f8ff'}});
+mod1.add(ui.Label('1. ФИКСАЦИЯ ОБЛАСТИ ИССЛЕДОВАНИЯ (ROI)', {fontWeight: 'bold', color: '#2980b9'}));
+
+var selectRoiMode = ui.Select({
+  items: ['А. Из системного Shapefile (Провинция/Коммуна)', 'B. Из нарисованной геометрии на карте', 'C. Ввод ссылки на Asset (Авто-извлечение)'],
+  value: 'А. Из системного Shapefile (Провинция/Коммуна)', style: {width: '350px'}
+});
+
+// --- РЕЖИМ A: ВЫБОР НЕСКОЛЬКИХ КОММУН ---
+var defaultShapefile = vietnam34; // Đảm bảo biến này đã khai báo ở trên
+var provSelect = ui.Select({placeholder: 'Загрузка провинции...', style: {width: '150px'}});
+var searchBox = ui.Textbox({placeholder: '🔍 Введите название коммуны...', style: {width: '150px'}});
+var selectAllCb = ui.Checkbox({label: '☑ Выбрать / Отменить все', value: true, style: {fontSize: '11px', color: 'blue'}});
+var scrollPanel = ui.Panel({style: {height: '180px', border: '1px solid #ccc', margin: '5px 0', backgroundColor: '#ffffff'}});
+var checkboxList = [];
+
+var panelModeA = ui.Panel([
+  ui.Panel([ui.Label('Провинция:'), provSelect, searchBox], ui.Panel.Layout.Flow('horizontal')),
+  selectAllCb, scrollPanel
+]);
+
+var vungHeThong = ee.FeatureCollection(defaultShapefile);
+vungHeThong.aggregate_array('ten_tinh').distinct().sort().evaluate(function(tinhs, error) {
+  if (error || !tinhs || !Array.isArray(tinhs)) { 
+    provSelect.items().reset([]);
+    provSelect.setPlaceholder('Ошибка! (Неверный Asset)'); 
+  } else { 
+    provSelect.items().reset(tinhs); 
+    provSelect.setPlaceholder('Выберите провинцию'); 
+  }
+});
+
+provSelect.onChange(function(tinh) {
+  scrollPanel.clear(); checkboxList = [];
+  scrollPanel.add(ui.Label('⏳ Загрузка коммун...'));
+  vungHeThong.filter(ee.Filter.eq('ten_tinh', tinh)).aggregate_array('ten_xa').distinct().sort().evaluate(function(xas, error) {
+    scrollPanel.clear();
+    if (error || !xas || !Array.isArray(xas)) {
+      scrollPanel.add(ui.Label('❌ Ошибка загрузки', {color: 'red', fontWeight: 'bold'})); return;
+    }
+    xas.forEach(function(xa) {
+      if(xa) { 
+        var cb = ui.Checkbox({label: xa, value: true}); 
+        checkboxList.push(cb); scrollPanel.add(cb); 
+      }
+    });
+    searchBox.setValue('');
+  });
+});
+
+searchBox.onChange(function(text) {
+  var lowerText = text.toLowerCase();
+  scrollPanel.style().set('shown', false); 
+  checkboxList.forEach(function(cb) { cb.style().set('shown', cb.getLabel().toLowerCase().indexOf(lowerText) > -1); });
+  scrollPanel.style().set('shown', true); 
+});
+
+selectAllCb.onChange(function(isChecked) {
+  checkboxList.forEach(function(cb) { if(cb.style().get('shown') !== false) cb.setValue(isChecked); });
+});
+
+// --- РЕЖИМ B: НАРИСОВАТЬ ГЕОМЕТРИЮ (ĐÃ THÊM CÔNG CỤ VẼ) ---
+var geomSelect = ui.Select({placeholder: 'Выберите слой...', style: {width: '180px'}});
+var btnRefreshGeom = ui.Button('🔄', function() {
+  var layers = Map.drawingTools().layers();
+  var names = [];
+  for (var i=0; i<layers.length(); i++) names.push(layers.get(i).getName());
+  geomSelect.items().reset(names);
+  if (names.length > 0) geomSelect.setValue(names[names.length-1]);
+});
+
+// Nút công cụ vẽ thủ công
+var pnlDrawTools = ui.Panel([
+  ui.Button({label: '🔶 Полигон', onClick: function() { Map.drawingTools().setShape('polygon'); Map.drawingTools().draw(); }}),
+  ui.Button({label: '🟦 Прямоугольник', onClick: function() { Map.drawingTools().setShape('rectangle'); Map.drawingTools().draw(); }}),
+  ui.Button({label: '🛑 Остановить', onClick: function() { Map.drawingTools().stop(); }})
+], ui.Panel.Layout.Flow('horizontal'));
+
+var panelModeB = ui.Panel([
+  ui.Label('Используйте кнопки ниже для рисования:', {fontSize: '11px', color: 'gray'}),
+  pnlDrawTools,
+  ui.Panel([geomSelect, btnRefreshGeom], ui.Panel.Layout.Flow('horizontal'))
+], 'flow', {shown: false});
+
+// --- РЕЖИМ C: ИЗВЛЕЧЕНИЕ ИЗ СЛОЯ НА КАРТЕ (АВТО) ---
+var selRoiLayer = ui.Select({placeholder: 'Выберите слой с Asset...', style: {width: '230px'}});
+var btnRefreshRoiLayer = ui.Button('🔄', function() {
+  var layers = Map.layers(); var names = [];
+  for(var i=0; i<layers.length(); i++) {
+    var n = layers.get(i).getName();
+    if (n.indexOf('Asset_') > -1) names.push(n); // Chỉ lọc các layer do Module 0 nạp
+  }
+  selRoiLayer.items().reset(names);
+  if(names.length > 0) selRoiLayer.setValue(names[names.length-1]);
+});
+
+var btnGetAssetGeom = ui.Button({
+  label: '🔲 Извлечь границы из выбранного слоя',
+  style: {color: 'white', backgroundColor: '#8e44ad', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var lyrName = selRoiLayer.getValue();
+    if(!lyrName) return alert('ОШИБКА: Выберите слой!');
+    
+    addLog('⏳ Извлечение точных границ слоя: ' + lyrName);
+    var targetLyr = null;
+    var layers = Map.layers();
+    for(var i=0; i<layers.length(); i++) { if(layers.get(i).getName() === lyrName) targetLyr = layers.get(i); }
+    
+    // Tự động lấy Geometry trực tiếp từ bản đồ, bỏ qua mọi lỗi loadTable
+    var eeObj = targetLyr.getEeObject();
+    var geom = eeObj.geometry();
+    
+    global_ROI = ee.FeatureCollection([ee.Feature(geom)]);
+    Map.addLayer(ee.Image().paint(global_ROI, 1, 3), {palette: 'red'}, 'Границы ' + lyrName + ' (ROI)', true);
+    Map.centerObject(global_ROI);
+    
+    addLog('✔️ Область исследования (ROI) успешно зафиксирована из слоя!');
+    alert('ROI зафиксирован! Вы можете переходить к Модулю 2.');
+  }
+});
+
+var panelModeC = ui.Panel([
+  ui.Label('Выберите загруженный Asset-слой из Модуля 0:', {fontSize: '11px', color: 'gray'}),
+  ui.Panel([selRoiLayer, btnRefreshRoiLayer], ui.Panel.Layout.Flow('horizontal')),
+  btnGetAssetGeom
+], 'flow', {shown: false});
+
+selectRoiMode.onChange(function(val) {
+  panelModeA.style().set('shown', val.indexOf('А.') > -1);
+  panelModeB.style().set('shown', val.indexOf('B.') > -1);
+  panelModeC.style().set('shown', val.indexOf('C.') > -1);
+});
+
+var processMode = ui.Select({items: ['Объединить в одну область (Merge)', 'Обрабатывать каждую область отдельно (Batch)'], value: 'Объединить в одну область (Merge)', style: {width: '350px'}});
+
+// --- NÚT CHỐT ROI CHÍNH (ĐÃ BỌC THÉP CHỐNG GHI ĐÈ LỖI) ---
+// var btnLockRoi = ui.Button({
+//   label: '🔒 ЗАФИКСИРОВАТЬ ОБЛАСТЬ ИССЛЕДОВАНИЯ', style: {color: 'darkred', stretch: 'horizontal', fontWeight: 'bold'},
+//   onClick: function() {
+//     var mode = selectRoiMode.getValue();
+//     try {
+//       if (mode.indexOf('А.') > -1) {
+//         var t = provSelect.getValue();
+//         var selectedCommunes = [];
+//         checkboxList.forEach(function(cb) { if (cb.getValue() === true) selectedCommunes.push(cb.getLabel()); });
+//         if(!t || selectedCommunes.length === 0) return alert('Пожалуйста, выберите провинцию и хотя бы 1 коммуну!');
+//         global_ROI = vungHeThong.filter(ee.Filter.eq('ten_tinh', t)).filter(ee.Filter.inList('ten_xa', selectedCommunes));
+//       } else if (mode.indexOf('B.') > -1) {
+//         var gName = geomSelect.getValue();
+//         var layers = Map.drawingTools().layers();
+//         for (var i=0; i<layers.length(); i++) {
+//           if (layers.get(i).getName() === gName) global_ROI = ee.FeatureCollection(layers.get(i).geometries().map(function(gm){return ee.Feature(gm)}));
+//         }
+//       } else if (mode.indexOf('C.') > -1) {
+//         // 🛡️ БРОНЕЖИЛЕТ ПРОТИВ ОШИБКИ "loadTable": 
+//         // Если ROI еще не создан фиолетовой кнопкой, блокируем выполнение!
+//         if (!global_ROI) {
+//           return alert('⚠️ Сначала нажмите ФИОЛЕТОВУЮ кнопку [Авто-извлечение], чтобы система правильно распознала границы снимка!');
+//         }
+//         // Если фиолетовая кнопка уже была нажата, мы просто пропускаем этот шаг 
+//         // и идем дальше отрисовывать красную рамку, ничего не перезаписывая!
+//       }
+      
+//       if(global_ROI) {
+//         Map.centerObject(global_ROI, 11);
+//         Map.addLayer(global_ROI.style({color: 'red', fillColor: '00000000', width: 2}), {}, 'Зафиксированная область исследования', false);
+//         alert('Область успешно зафиксирована! Можете переходить к Модулю 2.');
+//       }
+//     } catch(err) { alert('Ошибка загрузки области: ' + err.message); }
+//   }
+// });
+// --- NÚT ĐỎ CHỐT ROI CHÍNH (BỌC THÉP) ---
+var btnLockRoi = ui.Button({
+  label: '🔒 ЗАФИКСИРОВАТЬ ОБЛАСТЬ ИССЛЕДОВАНИЯ', style: {color: 'darkred', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var mode = selectRoiMode.getValue();
+    try {
+      if (mode.indexOf('А.') > -1) {
+        var t = provSelect.getValue();
+        var selectedCommunes = [];
+        checkboxList.forEach(function(cb) { if (cb.getValue() === true) selectedCommunes.push(cb.getLabel()); });
+        if(!t || selectedCommunes.length === 0) return alert('Выберите провинцию и коммуну!');
+        global_ROI = vungHeThong.filter(ee.Filter.eq('ten_tinh', t)).filter(ee.Filter.inList('ten_xa', selectedCommunes));
+      } else if (mode.indexOf('B.') > -1) {
+        var gName = geomSelect.getValue();
+        var layers = Map.drawingTools().layers();
+        for (var i=0; i<layers.length(); i++) {
+          if (layers.get(i).getName() === gName) global_ROI = ee.FeatureCollection(layers.get(i).geometries().map(function(gm){return ee.Feature(gm)}));
+        }
+      } else if (mode.indexOf('C.') > -1) {
+        if (!global_ROI) return alert('⚠️ Сначала нажмите ФИОЛЕТОВУЮ кнопку для извлечения границ!');
+      }
+      
+      if(global_ROI) {
+        Map.centerObject(global_ROI, 11);
+        Map.addLayer(global_ROI.style({color: 'red', fillColor: '00000000', width: 2}), {}, 'Зафиксированная область исследования', false);
+        alert('Область успешно зафиксирована!');
+      }
+    } catch(err) { alert('Ошибка загрузки области: ' + err.message); }
+  }
+});
+
+mod1.add(selectRoiMode); mod1.add(panelModeA); mod1.add(panelModeB); mod1.add(panelModeC);
+mod1.add(ui.Label('Режим вычислений для области:', {fontSize: '11px', color: 'gray'}));
+mod1.add(processMode); mod1.add(btnLockRoi);
+mainPanel.add(mod1);
+
+// mod1.add(selectRoiMode); mod1.add(panelModeA); mod1.add(panelModeB); mod1.add(panelModeC);
+// mod1.add(ui.Label('Режим вычислений для области:', {fontSize: '11px', color: 'gray'}));
+// mod1.add(processMode); mod1.add(btnLockRoi);
+// mainPanel.add(mod1);
+// =====================================================================
+// MODULE 2: ВЫБОР ИСТОЧНИКА СПУТНИКОВЫХ ДАННЫХ, ФИЛЬТРАЦИЯ ПО ВРЕМЕНИ И СИНТЕЗ
+// =====================================================================
+var mod2 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#fdfdfd'}});
+mod2.add(ui.Label('2. СПУТНИКОВЫЕ ДАННЫЕ И ВРЕМЯ', {fontWeight: 'bold', color: '#2c3e50'}));
+
+// Khối Checkbox hệ thống với ID rõ ràng
+var chkS2 = ui.Checkbox('Sentinel-2 (COPERNICUS/S2_SR_HARMONIZED)', true);
+var chkL89 = ui.Checkbox('Landsat 8/9 (LANDSAT/LC08_09/C02/T1_L2)', false);
+var chkL5 = ui.Checkbox('Landsat 5 (LANDSAT/LT05/C02/T1_L2)', false);
+var chkS1 = ui.Checkbox('Sentinel-1 Radar (COPERNICUS/S1_GRD)', false);
+
+mod2.add(ui.Label('Интегрированные источники:', {fontSize: '11px', color: 'gray'}));
+mod2.add(chkS2); mod2.add(chkL89); mod2.add(chkL5); mod2.add(chkS1);
+
+// Ô nhập Custom GEE Collection
+mod2.add(ui.Label('Пользовательский GEE ID (оставьте пустым, если не используется):', {fontSize: '11px', color: 'gray', margin: '10px 0 0 5px'}));
+var txtCustomCol = ui.Textbox({placeholder: 'Например: NASA/HLS/HLSL30/v2.0', style: {stretch: 'horizontal'}});
+mod2.add(txtCustomCol);
+
+// Ô nhập Asset người dùng
+// mod2.add(ui.Label('Пользовательский Asset (Image/Collection):', {fontSize: '11px', color: 'gray'}));
+// var txtUserAsset = ui.Textbox({placeholder: 'Например: projects/your-project/assets/my_image', style: {stretch: 'horizontal'}});
+// mod2.add(txtUserAsset);
+// --- QUẢN LÝ ASSET TỪ BẢN ĐỒ ---
+mod2.add(ui.Label('Пользовательский Asset (Слой с карты):', {fontSize: '11px', color: 'gray'}));
+var selAssetLayer = ui.Select({placeholder: 'Выберите слой...', style: {width: '180px'}});
+var btnRefreshAssetLyr = ui.Button('🔄', function() {
+  var layers = Map.layers(); var names = [];
+  for(var i=0; i<layers.length(); i++) {
+    if(layers.get(i).getName().indexOf('Asset_') > -1) names.push(layers.get(i).getName());
+  }
+  selAssetLayer.items().reset(names);
+  if(names.length > 0) selAssetLayer.setValue(names[names.length-1]);
+});
+var chkIsSingleImage = ui.Checkbox('Одиночный снимок', true); // Mặc định báo đây là 1 ảnh lẻ
+
+mod2.add(ui.Panel([selAssetLayer, btnRefreshAssetLyr, chkIsSingleImage], ui.Panel.Layout.Flow('horizontal')));
+
+// Bộ lọc Thời gian và Mây
+var txtStart = ui.Textbox({value: '2025-01-01', style: {width: '80px'}});
+var txtEnd = ui.Textbox({value: '2026-01-01', style: {width: '80px'}});
+var txtCloud = ui.Textbox({value: '20', style: {width: '40px'}});
+mod2.add(ui.Panel([ui.Label('С:'), txtStart, ui.Label('По:'), txtEnd, ui.Label('Облачность(%):'), txtCloud], ui.Panel.Layout.Flow('horizontal')));
+
+// Bảng danh sách ảnh (List Info)
+var infoPanel = ui.Panel({style: {backgroundColor: '#f9f9f9', fontSize: '11px', padding: '5px', shown: false, maxHeight: '150px'}});
+
+var btnCheckInfo = ui.Button({
+  label: '🔍 Просмотр списка снимков (Оптика / Радар)', style: {stretch: 'horizontal'},
+  onClick: function() {
+    if(!global_ROI) return alert('Сначала зафиксируйте область исследования (Модуль 1)!');
+    
+    // Xóa bảng cũ và hiển thị thông báo chờ
+    infoPanel.clear(); 
+    infoPanel.style().set('shown', true);
+    infoPanel.add(ui.Label('⏳ Поиск и сортировка снимков...', {color:'gray'}));
+    
+    var start = txtStart.getValue(), end = txtEnd.getValue(), cld = parseFloat(txtCloud.getValue());
+    var hasOptical = chkS2.getValue() || chkL89.getValue() || chkL5.getValue();
+    var hasRadar = chkS1.getValue();
+
+    if (!hasOptical && !hasRadar) {
+      infoPanel.clear();
+      return infoPanel.add(ui.Label('Выберите хотя бы один источник (Sentinel/Landsat/Radar)!', {color:'red'}));
+    }
+
+    // --- XỬ LÝ ẢNH QUANG HỌC (Sắp xếp theo độ mây) ---
+    if (hasOptical) {
+      var combinedCol = ee.ImageCollection([]);
+      if(chkS2.getValue()) combinedCol = combinedCol.merge(prepSentinel2(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'S2'); }));
+      if(chkL89.getValue()) combinedCol = combinedCol.merge(prepLandsat89(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L89'); }));
+      if(chkL5.getValue()) combinedCol = combinedCol.merge(prepLandsat5(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L5'); }));
+      
+      // Nhờ hàm prep đã set thuộc tính 'CLOUD', ta có thể sort chung an toàn
+      combinedCol.sort('CLOUD').limit(10).evaluate(function(fc, error) {
+        if(error || !fc || fc.features.length === 0) {
+          infoPanel.add(ui.Label('❌ Не найдено оптических снимков!', {color:'red'}));
+        } else {
+          infoPanel.add(ui.Label('Топ 10 оптических снимков (Меньше всего облаков):', {fontWeight: 'bold', color: '#27ae60'}));
+          fc.features.forEach(function(feat) {
+            // var cloud = feat.properties.CLOUD || 0;
+            var cloud = feat.properties.CLOUD_COVER || feat.properties.CLOUDY_PIXEL_PERCENTAGE || feat.properties.CLOUD || 0;
+            var timeStart = feat.properties['system:time_start'];
+            var date = timeStart != null ? new Date(timeStart).toISOString().split('T')[0] : 'No_Date';
+            infoPanel.add(ui.Label('ID: ' + feat.properties['system:index'] + ' | ☁️: ' + cloud.toFixed(1) + '% | 📅: ' + date, {fontSize: '10px'}));
+          });
+        }
+      });
+    }
+
+    // --- XỬ LÝ ẢNH RADAR (Sắp xếp theo thời gian mới nhất) ---
+    if (hasRadar) {
+      // Gọi hàm chuẩn bị Sentinel-1 và sắp xếp giảm dần theo thời gian (false)
+      prepSentinel1(global_ROI, start, end).sort('system:time_start', false).limit(10).evaluate(function(fc, error) {
+        if(error || !fc || fc.features.length === 0) {
+          infoPanel.add(ui.Label('❌ Радарные снимки (Sentinel-1) не найдены!', {color:'red'}));
+        } else {
+          infoPanel.add(ui.Label('Последние 10 радарных снимков (Сортировка по времени):', {fontWeight: 'bold', color: '#8e44ad'}));
+          fc.features.forEach(function(feat) {
+            var timeStart = feat.properties['system:time_start'];
+            var date = timeStart != null ? new Date(timeStart).toISOString().split('T')[0] : 'No_Date';
+            // Không in % mây vì radar không có mây
+            infoPanel.add(ui.Label('ID: ' + feat.properties['system:index'] + ' | 📡 Радар | 📅: ' + date, {fontSize: '10px'}));
+          });
+        }
+      });
+    }
+  }
+});
+mod2.add(btnCheckInfo); mod2.add(infoPanel);
+
+// var btnProcess = ui.Button({
+//   label: '⚙️ ЗАФИКСИРОВАТЬ И СИНТЕЗИРОВАТЬ ВХОДНЫЕ ДАННЫЕ', 
+//   style: {color: 'black', backgroundColor: '#27ae60', stretch: 'horizontal', fontWeight: 'bold'},
+//   onClick: function() {
+//     if(!global_ROI) return alert('Сначала зафиксируйте область исследования (Модуль 1)!');
+    
+//     var start = txtStart.getValue();
+//     var end = txtEnd.getValue();
+//     var cld = parseFloat(txtCloud.getValue());
+//     var customVal = txtCustomCol.getValue();
+//     var assetVal = txtUserAsset.getValue();
+    
+//     addLog('Начало синтеза данных с: ' + start + ' по ' + end);
+    
+//     // HÀM GỘP CHÍNH (Được gọi sau khi đã kiểm tra xong Asset)
+//     var runSynthesis = function(processedUserAsset) {
+//       var combinedCol = ee.ImageCollection([]);
+      
+//       try {
+//         // 1. Tích hợp Dữ liệu hệ thống
+//         if(chkS2.getValue()) combinedCol = combinedCol.merge(prepSentinel2(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'S2'); }));
+//         if(chkL89.getValue()) combinedCol = combinedCol.merge(prepLandsat89(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L89'); }));
+//         if(chkL5.getValue()) combinedCol = combinedCol.merge(prepLandsat5(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L5'); }));
+//         if(chkS1.getValue()) combinedCol = combinedCol.merge(prepSentinel1(global_ROI, start, end).map(function(i){ return i.set('source', 'S1'); }));
+        
+//         // 2. Xử lý Custom GEE ID
+//         if(customVal && customVal.trim() !== '') {
+//           var customCol = ee.ImageCollection(customVal.trim()).filterBounds(global_ROI).filterDate(start, end).map(function(i){ return i.set('source', 'CustGEE'); });
+//           combinedCol = combinedCol.merge(customCol);
+//         }
+        
+//         // 3. Nạp Asset Người dùng (đã được xử lý an toàn)
+//         if (processedUserAsset) {
+//           combinedCol = combinedCol.merge(processedUserAsset);
+//         }
+        
+//         // LƯU VÀO BIẾN TOÀN CỤC VÀ ĐÁNH GIÁ
+//         global_Collection = combinedCol;
+        
+//         global_Collection.size().evaluate(function(size, error) {
+//           if(error) {
+//             alert('Ошибка загрузки данных: ' + error);
+//             addLog('Ошибка загрузки данных: ' + error);
+//           } else if (size === 0) {
+//             alert('Внимание: В данный период и в данной области снимки не найдены!');
+//             addLog('Внимание: Collection пуста (0 снимков).');
+//           } else {
+//             alert('Успешно синтезирована Collection, содержащая ' + size + ' входных снимков!');
+//             addLog('✔️ Успешно зафиксировано! Общее количество снимков в Collection: ' + size);
+             
+//             ee.Image(global_Collection.first()).bandNames().evaluate(function(names) { addLog('Доступные каналы (Bands): ' + names.join(', '));});
+             
+//             var clearCount = getClearCount(global_Collection);
+//             Map.addLayer(clearCount.clip(global_ROI), {min: 0, max: Math.max(1, size/2), palette: ['red', 'yellow', 'green']}, 'Количество чистых наблюдений', false);
+//           }
+//         });
+//       } catch (err) { 
+//         alert('Ошибка при обработке блока синтеза данных: ' + err.message);
+//         addLog('Ошибка синтеза: ' + err.message);
+//       }
+//     };
+
+//     // KIỂM TRA LOẠI ASSET (NẾU CÓ) TRƯỚC KHI CHẠY TỔNG HỢP
+//     if (assetVal && assetVal.trim() !== '') {
+//       var assetPath = assetVal.trim();
+//       addLog('⏳ Проверка типа пользовательского Asset...');
+      
+//       ee.data.getAsset(assetPath, function(assetInfo, err) {
+//         if (err) {
+//           addLog('❌ Ошибка Asset: Невозможно прочитать ' + assetPath);
+//           return alert('Ошибка загрузки Asset пользователя!');
+//         }
+        
+//         var type = String(assetInfo.type).toUpperCase();
+//         var safeAssetCol;
+        
+//         if (type === 'IMAGE') {
+//           // Bọc Image đơn lẻ vào Collection ảo
+//           var userImg = ee.Image(assetPath).clip(global_ROI)
+//                           .set('system:time_start', ee.Date(start).millis())
+//                           .set('source', 'Asset');
+//           safeAssetCol = ee.ImageCollection([userImg]);
+//           addLog('✔️ Одиночный снимок (IMAGE) успешно интегрирован.');
+//         } 
+//         else if (type === 'IMAGE_COLLECTION' || type === 'IMAGECOLLECTION') {
+//           safeAssetCol = ee.ImageCollection(assetPath).filterBounds(global_ROI).filterDate(start, end)
+//                           .map(function(i){ return i.set('source', 'Asset'); });
+//           addLog('✔️ Коллекция (IMAGE_COLLECTION) успешно интегрирована.');
+//         } 
+//         else {
+//           addLog('❌ Ошибка: Asset не является изображением или коллекцией!');
+//           return;
+//         }
+        
+//         // Gọi hàm gộp chính sau khi đã bọc file an toàn
+//         runSynthesis(safeAssetCol);
+//       });
+//     } else {
+//       // Nếu người dùng không nhập Asset gì, chạy thẳng hàm gộp
+//       runSynthesis(null);
+//     }
+//   }
+// });
+var btnProcess = ui.Button({
+  label: '⚙️ ЗАФИКСИРОВАТЬ И СИНТЕЗИРОВАТЬ ВХОДНЫЕ ДАННЫЕ', 
+  style: {color: 'black', backgroundColor: '#27ae60', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    if(!global_ROI) return alert('Сначала зафиксируйте область исследования (Модуль 1)!');
+    
+    var start = txtStart.getValue(), end = txtEnd.getValue(), cld = parseFloat(txtCloud.getValue());
+    var customVal = txtCustomCol.getValue();
+    addLog('Начало синтеза данных с: ' + start + ' по ' + end);
+    var combinedCol = ee.ImageCollection([]);
+    
+    try {
+      if(chkS2.getValue()) combinedCol = combinedCol.merge(prepSentinel2(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'S2'); }));
+      if(chkL89.getValue()) combinedCol = combinedCol.merge(prepLandsat89(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L89'); }));
+      if(chkL5.getValue()) combinedCol = combinedCol.merge(prepLandsat5(global_ROI, start, end, cld).map(function(i){ return i.set('source', 'L5'); }));
+      if(chkS1.getValue()) combinedCol = combinedCol.merge(prepSentinel1(global_ROI, start, end).map(function(i){ return i.set('source', 'S1'); }));
+      if(customVal && customVal.trim() !== '') combinedCol = combinedCol.merge(ee.ImageCollection(customVal.trim()).filterBounds(global_ROI).filterDate(start, end).map(function(i){ return i.set('source', 'CustGEE'); }));
+      
+      // ===============================================================
+      // THUẬT TOÁN ĐỒNG BỘ TÊN KÊNH (HARMONIZATION) CHO ẢNH NGOÀI
+      // ===============================================================
+      var harmonizeCustomAsset = function(img) {
+        // Mẹo bọc thép: Đệm sẵn 8 kênh rỗng để GEE không bao giờ báo lỗi out-of-index
+        var dummy = ee.Image.constant([0,0,0,0,0,0,0,0]).rename(['d1','d2','d3','d4','d5','d6','d7','d8']);
+        var paddedImg = img.addBands(dummy); 
+        var numBands = img.bandNames().length();
+        
+        var renamedImg = ee.Image(ee.Algorithms.If(
+          numBands.eq(8),
+          // Nếu Planet 8-band: b2=Blue(index1), b4=Green(index3), b6=Red(index5), b8=NIR(index7)
+          paddedImg.select([1, 3, 5, 7], ['B02', 'B03', 'B04', 'B08']),
+          ee.Algorithms.If(
+            numBands.eq(4),
+            // Nếu Planet 4-band: b1=Blue(index0), b2=Green(index1), b3=Red(index2), b4=NIR(index3)
+            paddedImg.select([0, 1, 2, 3], ['B02', 'B03', 'B04', 'B08']),
+            img // Trả lại ảnh gốc nếu không khớp định dạng
+          )
+        ));
+        return forceOpticalBands(renamedImg, img).set('source', 'Asset');
+      };
+
+      // XỬ LÝ LẤY ASSET TỪ BẢN ĐỒ VÀ ĐỒNG BỘ
+      var lyrName = selAssetLayer.getValue();
+      if(lyrName) {
+        var targetLyr = null;
+        for(var i=0; i<Map.layers().length(); i++) { if(Map.layers().get(i).getName() === lyrName) targetLyr = Map.layers().get(i); }
+        
+        if(targetLyr) {
+          var eeObj = targetLyr.getEeObject();
+          var safeAssetCol;
+          if (chkIsSingleImage.getValue()) safeAssetCol = ee.ImageCollection([ee.Image(eeObj)]).map(harmonizeCustomAsset);
+          else safeAssetCol = ee.ImageCollection(eeObj).map(harmonizeCustomAsset);
+          
+          combinedCol = combinedCol.merge(safeAssetCol);
+          addLog('✔️ Пользовательский слой ' + lyrName + ' интегрирован и нормализован!');
+        }
+      }
+      
+      // KẾT THÚC VÀ ĐÁNH GIÁ COLLECTION
+      global_Collection = combinedCol;
+      global_Collection.size().evaluate(function(size, error) {
+        if(error) return addLog('Ошибка загрузки данных: ' + error);
+        if (size === 0) return addLog('Внимание: Collection пуста (0 снимков).');
+        
+        addLog('✔️ Успешно зафиксировано! Общее количество снимков: ' + size);
+        ee.Image(global_Collection.first()).bandNames().evaluate(function(names) { addLog('Доступные каналы: ' + names.join(', '));});
+        
+        var clearCount = getClearCount(global_Collection);
+        Map.addLayer(clearCount.clip(global_ROI), {min: 0, max: Math.max(1, size/2), palette: ['red', 'yellow', 'green']}, 'Количество чистых наблюдений', false);
+      });
+      
+    } catch (err) { addLog('Ошибка синтеза: ' + err.message); }
+  }
+});
+mod2.add(btnProcess);
+mainPanel.add(mod2);
+// =====================================================================
+// MODULE 3: ИЗВЛЕЧЕНИЕ ПРИЗНАКОВ, СТАТИСТИКА И PCA (V14 - PRO TIME-SERIES)
+// =====================================================================
+var mod3 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#f9f9f9'}});
+mod3.add(ui.Label('3. ИЗВЛЕЧЕНИЕ ПРИЗНАКОВ И TIME-SERIES PCA', {fontWeight: 'bold', color: '#8e44ad'}));
+
+// =====================================================================
+// БАЗА 178 ИНДЕКСОВ ДИСТАНЦИОННОГО ЗОНДИРОВАНИЯ (БЕЗ ДУБЛИКАТОВ И ОПТИМИЗИРОВАНО)
+// =====================================================================
+var opticalFormulas = {
+  // --- ГРУППА 1: БАЗОВЫЕ ВЕГЕТАЦИОННЫЕ ИНДЕКСЫ (NDVI И АНАЛОГИ) ---
+  'NDVI_ND800_680_ND827_668_ND833_658_ND895_675': { formula: '(B08 - B04) / (B08 + B04)', desc: 'Normalized Difference Vegetation Index & Variants' },
+  'GNDVI_GNDVIhyper_GNDVIhyper2': { formula: '(B08 - B03) / (B08 + B03)', desc: 'Green Normalized Difference Vegetation Index' },
+  'BNDVI_PSNDc1_PSNDc2': { formula: '(B08 - B02) / (B08 + B02)', desc: 'Blue Normalized Difference Vegetation Index / Pigment Specific' },
+  'RVI_PSSRb1_PSSRa1_SR800_680_SR801_670_DVI': { formula: 'B08 / B04', desc: 'Ratio Vegetation Index / Pigment Specific Simple Ratio' },
+  'SR800_550_SR801_550_PBI_GRVI': { formula: 'B08 / B03', desc: 'Plant Biochemical Index / Green Ratio Vegetation Index' },
+  'D800_680_D833_658': { formula: 'B08 - B04', desc: 'Difference 800/680 (NIR-Red)' },
+  'GDVI_D800_550': { formula: 'B08 - B03', desc: 'Green Difference Vegetation Index' },
+  'D678_500': { formula: 'B04 - B02', desc: 'Difference 678/500' },
+
+  // --- ГРУППА 2: SOIL ADJUSTED & ENHANCED (С УЧЕТОМ ПОЧВЫ И АТМОСФЕРЫ) ---
+  'EVI': { formula: '2.5 * (B08 - B04) / ((B08 + 6.0 * B04 - 7.5 * B02) + 1.0)', desc: 'Enhanced Vegetation Index' },
+  'EVI2': { formula: '2.4 * (B08 - B04) / (B08 + B04 + 1.0)', desc: 'Enhanced Vegetation Index 2' },
+  'EVI2_2': { formula: '2.5 * (B08 - B04) / (B08 + 2.4 * B04 + 1.0)', desc: 'Enhanced Vegetation Index 2 (Alternative)' },
+  'SAVI': { formula: '(B08 - B04) / (B08 + B04 + L_218) * (1.0 + L_218)', desc: 'Soil Adjusted Vegetation Index' },
+  'OSAVI': { formula: '(1.0 + 0.16) * (B08 - B04) / (B08 + B04 + 0.16)', desc: 'Optimized Soil Adjusted Vegetation Index' },
+  'MSAVI_MSAVIhyper': { formula: '(2.0 * B08 + 1.0 - (((2.0 * B08 + 1.0)**2.0) - 8.0 * (B08 - B04))**0.5) / 2.0', desc: 'Modified Soil Adjusted Vegetation Index' },
+  'SAVI2': { formula: 'B08 / (B04 + b_224 / a_224)', desc: 'Soil-adjusted Vegetation Index 2' },
+  'SAVI3': { formula: '(1.0 + 0.5) * (B08 - B04) / (B08 + B04 + 0.5)', desc: 'Soil and Atmospherically Resistant Vegetation Index 3' },
+  'GOSAVI': { formula: '(B08 - B03) / (B08 + B03 + Y_47)', desc: 'Green Optimized Soil Adjusted Vegetation Index' },
+  'GSAVI': { formula: '(B08 - B03) / (B08 + B03 + L_48) * (1.0 + L_48)', desc: 'Green Soil Adjusted Vegetation Index' },
+  'ATSAVI': { formula: '1.22 * (B08 - 1.22 * B04 - 0.03) / (1.22 * B08 + B04 - 1.22 * 0.03 + 0.08 * (1.0 + 1.22**2.0))', desc: 'Adjusted Transformed Soil-Adjusted VI' },
+  'TSAVI': { formula: '(B_239 * (B08 - B_239 * B04 - A_239)) / (B04 + B_239 * (B08 - A_239) + X_239 * (1.0 + (B_239**2.0)))', desc: 'Transformed Soil Adjusted Vegetation Index' },
+  'TSAVI_2': { formula: '(a_240 * B08 - a_240 * B04 - b_240) / (B04 + a_240 * B08 - a_240 * b_240)', desc: 'Transformed Soil Adjusted Vegetation Index 2' },
+  'ARVI': { formula: '(B8A - B04 - y_7 * (B04 - B02)) / (B8A + B04 - y_7 * (B04 - B02))', desc: 'Atmospherically Resistant Vegetation Index' },
+  'ARVI2': { formula: '-0.18 + 1.17 * ((B08 - B04) / (B08 + B04))', desc: 'Atmospherically Resistant Vegetation Index 2' },
+  'SARVI': { formula: '(1.0 + L_219) * (B08 - (Rr_219 - y_219 * (RB_219 - Rr_219))) / (B08 + -(Rr_219 - y_219 * (RB_219 - Rr_219)) + L_219)', desc: 'Soil and Atmospherically Resistant Vegetation Index' },
+  'SARVI2': { formula: '2.5 * (B08 - B04) / (1.0 + B08 + 6.0 * B04 - 7.5 * B02)', desc: 'Soil and Atmospherically Resistant Vegetation Index 2' },
+  'AFRI1600': { formula: 'B08 - 0.66 * B11 / (B08 + 0.66 * B11)', desc: 'Aerosol Free Vegetation Index 1600' },
+  'AFRI2100': { formula: 'B08 - 0.5 * B12 / (B08 + 0.56 * B12)', desc: 'Aerosol Free Vegetation Index 2100' },
+
+  // --- ГРУППА 3: ВОДА И ВЛАЖНОСТЬ (WATER & MOISTURE) ---
+  'NDMI_NDII_NDII2_ND833_1649': { formula: '(B08 - B11) / (B08 + B11)', desc: 'Normalized Difference Moisture/Infrared Index' },
+  'NBR_MNDVI_ND800_2170': { formula: '(B08 - B12) / (B08 + B12)', desc: 'Normalized Burn Ratio / Modified NDVI' },
+  'NDSI': { formula: '(B11 - B12) / (B11 + B12)', desc: 'Normalized Difference Salinity Index' },
+  'GVMI': { formula: '((B08 + 0.1) - (B12 + 0.02)) / ((B08 + 0.1) + (B12 + 0.02))', desc: 'Global Vegetation Moisture Index' },
+  'LWCI': { formula: 'log(1.0 - (B08 - MIDIR_58)) / log(-(1.0 - (B08 - MIDIR_58)))', desc: 'Leaf Water Content Index' },
+  'MSI_MSI2_Ferric_Oxides': { formula: 'B11 / B08', desc: 'Moisture Stress Index / Ferric Oxides' },
+  'Alteration_Laterite_TM5_TM7': { formula: 'B11 / B12', desc: 'Alteration / Laterite / Ratio 1650/2218' },
+  'RDI': { formula: 'B12 / B08', desc: 'Ratio Drought Index' },
+
+  // --- ГРУППА 4: КРАСНЫЙ КРАЙ (RED-EDGE) И ХЛОРОФИЛЛ ---
+  'NDRE_NDVI690_710_Rededge2_VI700': { formula: '(B08 - B05) / (B08 + B05)', desc: 'Normalized Difference Red-Edge / VI 700' },
+  'Rededge1_SR700_670_SR710_670_SR672_708_SR675_700_SR675_705': { formula: 'B05 / B04', desc: 'Red-Edge 1 / Simple Ratio 700/670' },
+  'CIrededge': { formula: 'B08 / B05 - 1.0', desc: 'Chlorophyll Index Red-Edge' },
+  'Chlred_edge': { formula: '((B07 / B05)**(-1.0))', desc: 'Chlorophyll Red-Edge' },
+  'CIgreen': { formula: 'B08 / B03 - 1.0', desc: 'Chlorophyll Index Green' },
+  'Chlgreen': { formula: '((B07 / B03)**(-1.0))', desc: 'Chlorophyll Green' },
+  'CCCI': { formula: '((B08 - B05) / (B08 + B05)) / ((B08 - B04) / (B08 + B04))', desc: 'Canopy Chlorophyll Content Index' },
+  'CARI': { formula: '(B05 / B04) * (((((B05 - B03) / 150.0 * 670.0 + B04 + (B03 - ((B05 - B03) / 150.0 * 550.0)))**2.0)**0.5) / ((((B05 - B03) / (150.0**2.0) + 1.0)**0.5)))', desc: 'Chlorophyll Absorption Ratio Index' },
+  'CARI2': { formula: '((((B05 - B03) / 150.0 * B04 + B04 + B03 - (a_13 * B03))**2)**0.5 / (((a_13**2.0) + 1.0)**0.5)) * (B05 / B04)', desc: 'Chlorophyll Absorption Ratio Index 2' },
+  'MCARI': { formula: '((B05 - B04) - 0.2 * (B05 - B03)) * (B05 / B04)', desc: 'Modified Chlorophyll Absorption in Reflectance Index' },
+  'MCARI1': { formula: '1.2 * (2.5 * (B08 - B04) - 1.3 * (B08 - B03))', desc: 'Modified Chlorophyll Absorption 1' },
+  'MCARI2': { formula: '1.5 * (2.5 * (B08 - B04) - 1.3 * (B08 - B03)) / (((2.0 * B08 + 1.0)**2.0) - (6.0 * B08 - 5.0 * (B04**0.5)) - 0.5)**0.5', desc: 'Modified Chlorophyll Absorption 2' },
+  'TCARI': { formula: '3.0 * ((B05 - B04) - 0.2 * (B05 - B03) * (B05 / B04))', desc: 'Transformed Chlorophyll Absorption Ratio' },
+  'TCI': { formula: '1.2 * (B05 - B03) - 1.5 * (B04 - B03) * (B05 / B04)**0.5', desc: 'Triangular Chlorophyll Index' },
+  'REIP1': { formula: '(700.0 + 40.0 * ((((B04 + B07) / 2.0) - B05) / (B06 - B05)))*0.001', desc: 'Red-Edge Inflection Point 1' },
+  'REIP2': { formula: '(702.0 + 40.0 * ((((B04 + B07) / 2.0) - B05) / (B06 - B05)))*0.001', desc: 'Red-Edge Inflection Point 2' },
+  'REIP3': { formula: '(705.0 + 35.0 * ((((B04 + B07) / 2.0) - B05) / (B06 - B05)))*0.001', desc: 'Red-Edge Inflection Point 3' },
+  'REP': { formula: '(700.0 + 40.0 * (((B04 + B07) / 2.0) - B05) / (B06 - B05))*0.001', desc: 'Red-Edge Position' },
+  
+  // --- ГРУППА 5: МИНЕРАЛЫ И ОТКРЫТАЯ ПОЧВА (MINERALS & BARE SOIL) ---
+  'Fe3_GI_RGR_SR672_550_SR674_553_SR675_555_SR560_658': { formula: 'B04 / B03', desc: 'Ferric Iron Fe3+ / Red-Green Ratio' },
+  'Fe2_Ferrous_iron': { formula: 'B12 / B08 + B03 / B04', desc: 'Ferrous Iron Fe2+' },
+  'Ferrous_Silicates': { formula: 'B12 / B11', desc: 'Ferrous Silicates' },
+  'Soil_Composition_Index': { formula: '(B11 - B08) / (B11 + B08)', desc: 'Soil Composition Index' },
+  'SBL': { formula: 'B09 - 2.4 * B04', desc: 'Soil Background Line' },
+  'Gossan': { formula: 'B11 / B04', desc: 'Gossan Mineral' },
+
+  // --- ГРУППА 6: ДРУГИЕ МАТЕМАТИЧЕСКИЕ ИНДЕКСЫ ---
+  'CTVI': { formula: '(((B04 - B03) / (B04 + B03)) + 0.5) / (((((B04 - B03) / (B04 + B03)) + 0.5)**2)**0.5) * (((((((B04 - B03) / (B04 + B03))) + 0.5)**2)**0.5))**0.5', desc: 'Corrected Transformed Vegetation Index' },
+  'GEMI': { formula: '((2.0 * ((B08**2.0) - (B04**2.0)) + 1.5 * B08 + 0.5 * B04) / (B08 + B04 + 0.5) * (1.0 - 0.25 * (2.0 * ((B08**2.0) - (B04**2.0)) + 1.5 * B08 + 0.5 * B04) / (B08 + B04 + 0.5)) - (B04 - 0.125) / (1.0 - B04))', desc: 'Global Environment Monitoring Index' },
+  'RDVI_RDVI2': { formula: '(B08 - B04) / ((B08 + B04)**0.5)', desc: 'Renormalized Difference Vegetation Index' },
+  'MSR670_MSRNir_Red': { formula: '((B08 / B04) - 1.0) / ((B08 / B04) + 1.0)**0.5', desc: 'Modified Simple Ratio' },
+  'TNDVI': { formula: '((((B04 - B03) / (B04 + B03))) + 0.5)**0.5', desc: 'Transformed NDVI (from text definition)' },
+  'NLI': { formula: '((B08**2.0) - B04) / ((B08**2.0) + B04)', desc: 'Nonlinear Vegetation Index' },
+
+};
+var radarFormulas = {
+  'VV_VH_Ratio': { formula: 'VV / (VH + 1e-7)', desc: 'Отношение VV/VH' },
+  'RVI': { formula: '4 * VH / (VV + VH + 1e-7)', desc: 'Радарный вегетационный индекс' },
+  'Radar_NDVI': { formula: '(VV - VH) / (VV + VH + 1e-7)', desc: 'Радарный NDVI' }
+};
+var currentFormulas = {}; 
+
+// ==========================================
+// 2. ОБЪЯВЛЕНИЕ ПОЛЬЗОВАТЕЛЬСКОГО ИНТЕРФЕЙСА (UI)
+// ==========================================
+var selectMode = ui.Select({
+  items: ['1 Лучший снимок (Минимум облаков)', 'Обработка снимка по ID', 'Time-Series (Медиана)', 'PCA для временных рядов (Каналы/Индексы)'], 
+  value: '1 Лучший снимок (Минимум облаков)', style: {width: '350px'}
+});
+mod3.add(ui.Label('ШАГ 1: Выбор режима и загрузка данных', {fontWeight: 'bold', color: '#d35400', fontSize: '12px'}));
+mod3.add(ui.Panel([ui.Label('Режим:'), selectMode], ui.Panel.Layout.Flow('horizontal')));
+
+var btnLoadData = ui.Button({
+  label: '🔄 ПОДКЛЮЧЕНИЕ И ПРОВЕРКА ДАННЫХ ИЗ МОДУЛЯ 2',
+  style: {color: 'black', backgroundColor: '#3498db', stretch: 'horizontal'},
+  onClick: function() {
+    if(!global_Collection) return alert('Нет данных! Сначала зафиксируйте область и время в Модуле 2.');
+    
+    addLog('--- ПРОВЕРКА НАБОРА ДАННЫХ ---');
+    var firstImage = ee.Image(global_Collection.first());
+    
+    firstImage.bandNames().evaluate(function(bNames) {
+      if(!bNames) return addLog('❌ Ошибка: Не удалось прочитать список каналов.');
+      var isRadar = bNames.indexOf('VV') > -1;
+      addLog('📡 Определение спутника: ' + (isRadar ? 'РАДАР (Sentinel-1)' : 'ОПТИКА (S2/Landsat)'));
+      currentFormulas = isRadar ? radarFormulas : opticalFormulas;
+      
+      idxScrollPanel.clear(); idxCheckboxes = [];
+      Object.keys(currentFormulas).forEach(function(key) {
+        var cb = ui.Checkbox({label: key + ' - ' + currentFormulas[key].desc, value: false});
+        cb.indexID = key;
+        idxCheckboxes.push(cb); idxScrollPanel.add(cb);
+      });
+      
+      pcaScrollPanel.clear(); pcaCbList = [];
+      bNames.forEach(function(name) {
+        var isChecked = false; // Mặc định tắt hết
+        
+        // 1. Chỉ bật mặc định các band 10m và 20m xịn
+        if (isRadar && (name === 'VV' || name === 'VH')) isChecked = true;
+        if (!isRadar && name.match(/^(B2|B3|B4|B5|B6|B7|B8|B8A|B11|B12|BLUE|GREEN|RED|NIR|SWIR1|SWIR2)/i)) isChecked = true;
+        
+        // 2. ÉP TẮT TUYỆT ĐỐI các band 60m, band nhiễu (kể cả có dính đuôi _min, _max trong Time-series)
+        if (name.match(/(B01|B09|B10|QA|MSK|AEROSOL|cloud)/i)) isChecked = false;
+
+        var cb = ui.Checkbox({label: name, value: isChecked});
+        pcaCbList.push(cb); pcaScrollPanel.add(cb);
+      });
+      panelSettings.style().set('shown', true);
+      btnProcessFeatures.setDisabled(false);
+
+      // TRÍCH XUẤT LỊCH CHỤP THEO THÁNG (ROSTER) - ĐÃ FIX LỖI CRASH
+      var timeList = global_Collection.aggregate_array('system:time_start');
+      var cloudList = isRadar ? ee.List.repeat(0, global_Collection.size()) : global_Collection.aggregate_array('CLOUD');
+    
+      ee.Dictionary({t: timeList, c: cloudList}).evaluate(function(res, err) {
+        if(err || !res) return addLog('⚠️ Ошибка получения расписания снимков: ' + err);
+        var times = res.t; 
+        var clouds = res.c;
+        var roster = {};
+      
+        for(var i=0; i<times.length; i++) {
+          var d = new Date(times[i]);
+          var mStr = d.getFullYear() + '-' + ('0' + (d.getMonth()+1)).slice(-2);
+          var dStr = ('0' + d.getDate()).slice(-2);
+          if(!roster[mStr]) roster[mStr] = [];
+          var cloudVal = isRadar ? 'Radar' : (clouds[i] != null ? clouds[i].toFixed(1) + '%' : '0%');
+          roster[mStr].push(dStr + ' (Облачность: ' + cloudVal + ')');
+        }
+      
+        addLog('📅 ОТЧЕТ О КАЧЕСТВЕ СНИМКОВ ПО МЕСЯЦАМ:');
+        Object.keys(roster).sort().forEach(function(m) {
+          addLog(' • Месяц ' + m + ' [' + roster[m].length + ' снимков]: ' + roster[m].join(', '));
+        });
+      });
+    });
+  }
+});
+mod3.add(btnLoadData);
+
+// --- KHỐI CÀI ĐẶT ---
+var panelSettings = ui.Panel({style: {shown: false, border: '1px solid #e0e0e0', padding: '5px'}});
+mod3.add(panelSettings);
+panelSettings.add(ui.Label('ШАГ 2: Настройка признаков', {fontWeight: 'bold', color: '#d35400', fontSize: '12px'}));
+
+var panelCustomID = ui.Panel({style: {shown: false}});
+var txtCustomImgID = ui.Textbox({placeholder: 'Введите ID снимка...', style: {stretch: 'horizontal'}});
+panelCustomID.add(ui.Label('ID снимка для обработки:')).add(txtCustomImgID);
+panelSettings.add(panelCustomID);
+
+// SỬA LỖI TẠI ĐÂY: Khai báo biến chkInterpolate đàng hoàng
+var chkInterpolate = ui.Checkbox('Интерполяция пробелов (Gap-filling) для временных рядов', true);
+panelSettings.add(chkInterpolate);
+
+var panelIndices = ui.Panel({style: {shown: true}});
+var idxScrollPanel = ui.Panel({style: {height: '150px', border: '1px solid #ccc', backgroundColor: '#ffffff'}});
+var idxSelectAll = ui.Checkbox('☑ Выбрать все / Отменить выбор индексов', false);
+var idxCheckboxes = [];
+
+// Bẫy lỗi bùng nổ sự kiện bằng tham số fireEvent = false
+idxSelectAll.onChange(function(val) { 
+  idxCheckboxes.forEach(function(cb) { cb.setValue(val, false); }); 
+});
+panelIndices.add(ui.Label('Выберите индексы (Используются также для ввода PCA):')).add(idxSelectAll).add(idxScrollPanel);
+panelSettings.add(panelIndices);
+
+var panelStats = ui.Panel({style: {shown: false}});
+var chkStats = ui.Checkbox('Вычислить статистику временного ряда (Min, Max, Mean, Std)', true);
+panelStats.add(chkStats);
+panelSettings.add(panelStats);
+
+// --- BẢNG CÀI ĐẶT PCA (DÙNG CHUNG CHO CẢ SPATIAL & TIME-SERIES) ---
+var panelPCA_Settings = ui.Panel({style: {shown: true, border: '1px dashed #aaa', padding: '5px'}});
+var pcaScrollPanel = ui.Panel({style: {height: '150px', border: '1px solid #ccc', backgroundColor: '#ffffff'}});
+var pcaSelectAll = ui.Checkbox('☑ Выбрать все / Отменить выбор каналов', false);
+var pcaCbList = [];
+pcaSelectAll.onChange(function(val) { 
+  pcaCbList.forEach(function(cb) { cb.setValue(val, false); }); 
+});
+
+var txtPCA = ui.Textbox({value: '8', style: {width: '40px'}});
+var chkZScore = ui.Checkbox('Z-Score нормализация перед PCA', true, {fontSize: '11px'});
+var chkMinMax = ui.Checkbox('Нормализация 2-98% перцентиля после PCA', true, {fontSize: '11px'});
+panelPCA_Settings.add(ui.Label('Выберите исходные каналы для анализа:', {fontWeight: 'bold'}))
+                 .add(pcaSelectAll).add(pcaScrollPanel)
+                 .add(ui.Panel([ui.Label('Кол-во PC:'), txtPCA], ui.Panel.Layout.Flow('horizontal')))
+                 .add(chkZScore).add(chkMinMax);
+
+var chkPCA = ui.Checkbox('Активировать пространственный анализ PCA', false);
+
+// Khối chống vết cắt (Chỉ hiện ở Time-series PCA)
+var panelSeamFix = ui.Panel({style: {shown: false}});
+var chkSeamFix = ui.Checkbox({label: 'Устранение швов орбит (Объединение снимков)', value: false, style: {fontWeight: 'bold', color: '#c0392b'}});
+chkSeamFix.onChange(function(val) {}); // Bẫy rỗng nuốt sự kiện ngầm của GEE tránh lỗi e.sSa.apply
+
+var txtSeamNum = ui.Textbox({value: '30', style: {width: '40px'}});
+var selSeamUnit = ui.Select({items: ['day', 'month'], value: 'day'});
+panelSeamFix.add(chkSeamFix).add(ui.Panel([ui.Label('Объединять по:'), txtSeamNum, selSeamUnit], ui.Panel.Layout.Flow('horizontal')));
+
+panelSettings.add(chkPCA).add(panelSeamFix).add(panelPCA_Settings);
+
+var chkShowInput = ui.Checkbox('Отображать входной слой на карте', true);
+var chkShowResult = ui.Checkbox('Отображать слой результатов на карте', true);
+panelSettings.add(ui.Panel([chkShowInput, chkShowResult], ui.Panel.Layout.Flow('horizontal')));
+
+var updateUI = function() {
+  var mode = selectMode.getValue();
+  var isTsPca = (mode === 'PCA для временных рядов (Каналы/Индексы)');
+  
+  panelCustomID.style().set('shown', mode === 'Обработка снимка по ID');
+  panelStats.style().set('shown', mode === 'Time-Series (Медиана)');
+  panelSeamFix.style().set('shown', isTsPca);
+
+  // Rất quan trọng: Bắt buộc hiện bảng cài đặt PCA nếu là chế độ TS PCA
+  if (isTsPca) {
+    chkPCA.style().set('shown', false); // Ẩn checkbox tùy chọn
+    panelPCA_Settings.style().set('shown', true); // Luôn mở bảng PCA
+  } else {
+    chkPCA.style().set('shown', true);
+    panelPCA_Settings.style().set('shown', chkPCA.getValue());
+  }
+};
+
+// Bọc trong function vô danh để chặn các đối số ngầm của GEE gây lỗi
+selectMode.onChange(function() { updateUI(); });
+chkPCA.onChange(function() { updateUI(); });
+
+mod3.add(ui.Label('Панель информации о вычислениях (Log Console):', {fontWeight: 'bold', fontSize: '11px'}));
+mod3.add(logPanel);
+
+// HÀM XÂY DỰNG MÔI TRƯỜNG BIẾN (TỐI ƯU HÓA HOÀN TOÀN)
+function buildEnv(img) {
+  return {
+    'B01': img.select('B01'), 'B02': img.select('B02'), 'BLUE': img.select('BLUE'),
+    'B03': img.select('B03'), 'GREEN': img.select('GREEN'),
+    'B04': img.select('B04'), 'RED': img.select('RED'),
+    'B05': img.select('B05'), 'B06': img.select('B06'), 'B07': img.select('B07'),
+    'B08': img.select('B08'), 'NIR': img.select('NIR'), 'B8A': img.select('B8A'),
+    'B09': img.select('B09'), 'B10': img.select('B10'),
+    'B11': img.select('B11'), 'SWIR1': img.select('SWIR1'),
+    'B12': img.select('B12'), 'SWIR2': img.select('SWIR2'),
+    'VV': img.select('VV'), 'VH': img.select('VH'),
+    'TEMP': img.select('TEMP'),
+    
+    // Hệ số khoa học dành cho 178 Chỉ số
+    'y_7': 0.069, 'a_13': 0.496, 'a_35': 0.331, 'b_35': 0.329,
+    'Y_47': 0.120, 'L_48': 0.482, 'a_52': 0.393, 'b_52': 0.809,
+    'MIDIR_58': 0.101, 'SWIRmin_119': 0.378, 'SWIRmax_119': 0.397, 'SWIIRmin_119': 0.027,
+    'a_122': 0.149, 'ar_122': 0.374, 'b_122': 0.735,
+    'r700_123': 0.715, 'r675_123': 0.722, 'r700_124': 0.989, 'r680_124': 0.848,
+    'r670_125': 0.382, 'r800_125': 0.935, 'r680_126': 0.523, 'r800_126': 0.866,
+    'r500_127': 0.535, 'r800_127': 0.712, 'r470_128': 0.503, 'r800_128': 0.153,
+    'MIRmin_138': 0.259, 'MIRmax_138': 0.640, 'L_141': 0.781, 'SWIRI_191': 0.887,
+    'L_218': 0.725, 'y_219': 0.735, 'Rr_219': 0.740, 'L_219': 0.487, 'RB_219': 0.560,
+    'a_224': 0.064, 'b_224': 0.918, 'X_239': 0.114, 'A_239': 0.824, 'B_239': 0.421,
+    'a_240': 0.419, 'b_240': 0.787, 'a_247': 0.752
+  };
+}
+
+function interpolateGaps(collection, roi) {
+  var timeStack = collection.sort('system:time_start');
+  return timeStack.map(function(img) {
+    var date = img.date();
+    var windowCol = timeStack.filterDate(date.advance(-45, 'day'), date.advance(45, 'day'));
+    return img.unmask(windowCol.median()).unmask(0).copyProperties(img, img.propertyNames());
+  });
+}
+
+// ОБНОВЛЕННАЯ ФУНКЦИЯ PCA С ДИНАМИЧЕСКИМ РАЗРЕШЕНИЕМ
+function runAdvancedPCA(img, bandsList, numPCs, region, doZScore, doMinMax, calcScale) {
+  var input = ee.Image(img).select(bandsList).unmask(0);
+  var standardized = input;
+  
+  if (doZScore) { 
+    var mean = input.reduceRegion({reducer: ee.Reducer.mean(), geometry: region, scale: calcScale, maxPixels: 1e13, tileScale: 8});
+    var std = input.reduceRegion({reducer: ee.Reducer.stdDev(), geometry: region, scale: calcScale, maxPixels: 1e13, tileScale: 8});
+    standardized = input.subtract(mean.toImage(bandsList)).divide(std.toImage(bandsList).add(1e-7));
+  } else {
+    var mean2 = input.reduceRegion({reducer: ee.Reducer.mean(), geometry: region, scale: calcScale, maxPixels: 1e13, tileScale: 8});
+    standardized = input.subtract(mean2.toImage(bandsList));
+  }
+  
+  var covar = standardized.toArray().reduceRegion({
+    reducer: ee.Reducer.centeredCovariance(), geometry: region, scale: calcScale, maxPixels: 1e13, tileScale: 8 
+  }).get('array');
+  
+  var covarArray = ee.Array(ee.Algorithms.If(ee.Algorithms.IsEqual(covar, null), ee.Array.identity(bandsList.length()).toList(), covar));
+  var eigen = covarArray.eigen(); 
+  var eigenValues = eigen.slice(1, 0, 1).project([0]);
+  var eigenVectors = eigen.slice(1, 1); 
+  
+  var totalVar = eigenValues.reduce(ee.Reducer.sum(), [0]).get([0]);
+  eigenValues.divide(totalVar).multiply(100).evaluate(function(varList, err) {
+    if (varList && !err) {
+      var varStr = varList.slice(0, numPCs).map(function(v, i) { return 'PC' + (i+1) + ': ' + Math.max(v,0).toFixed(2) + '%'; }).join(' | ');
+      addLog('📊 Дисперсия PCA: ' + varStr);
+    }
+  });
+  
+  var pcs = ee.Image(eigenVectors).matrixMultiply(standardized.toArray().toArray(1)); 
+  var pcNames = bandsList.map(function(b) { return ee.String('PC_').cat(ee.Number(bandsList.indexOf(b)).add(1).format('%d')); });
+  var actualPCs = ee.Number(numPCs).max(1).min(bandsList.length());
+  var pcsImg = pcs.arrayProject([0]).arrayFlatten([pcNames]).select(ee.List.sequence(0, actualPCs.subtract(1)));
+
+  if (doMinMax) { 
+    var percentiles = pcsImg.reduceRegion({
+      reducer: ee.Reducer.percentile([2, 98]), geometry: region, scale: calcScale, maxPixels: 1e13, tileScale: 8, bestEffort: true
+    });
+    var normalized = pcsImg.bandNames().map(function(bn) {
+      var b = ee.String(bn);
+      var p2 = ee.Number(percentiles.get(b.cat('_p2')));
+      var p98 = ee.Number(percentiles.get(b.cat('_p98')));
+      return pcsImg.select([b]).subtract(p2).divide(p98.subtract(p2).add(1e-7)).clamp(0, 1).rename([b]); 
+    });
+    return ee.ImageCollection.fromImages(normalized).toBands().rename(pcsImg.bandNames());
+  }
+  return pcsImg;
+}
+
+// --- БЛОК ЭКСПОРТА И НАСТРОЙКИ РАЗРЕШЕНИЯ (EXPORT & SCALE) ---
+var panelExport = ui.Panel({style: {border: '1px solid #aaa', margin: '5px 0', padding: '5px', backgroundColor: '#ecf0f1'}});
+var chkToDrive = ui.Checkbox('Экспорт на Google Drive', false);
+var chkToAsset = ui.Checkbox('Экспорт в GEE Assets', false);
+var txtExportName = ui.Textbox({placeholder: 'Префикс имени...', value: 'RS_Result'}); 
+var txtScale = ui.Textbox({value: '30', style: {width: '50px'}}); // НОВОЕ ПОЛЕ: SCALE
+
+panelExport.add(ui.Label('📤 ЭКСПОРТ И РАЗРЕШЕНИЕ (Scale)', {fontWeight:'bold', fontSize:'12px'}));
+panelExport.add(ui.Panel([ui.Label('Разрешение вычислений (м):', {fontWeight: 'bold', color: '#c0392b'}), txtScale, ui.Label('(Для больших областей укажите 100-250)')], ui.Panel.Layout.Flow('horizontal')));
+panelExport.add(ui.Panel([chkToDrive, chkToAsset], ui.Panel.Layout.Flow('horizontal')));
+panelExport.add(ui.Panel([ui.Label('Префикс:'), txtExportName], ui.Panel.Layout.Flow('horizontal')));
+mod3.add(panelExport);
+
+function getReadableTimestamp() {
+  var now = new Date();
+  var y = now.getFullYear(); var m = ('0' + (now.getMonth() + 1)).slice(-2);
+  var d = ('0' + now.getDate()).slice(-2); var h = ('0' + now.getHours()).slice(-2);
+  var min = ('0' + now.getMinutes()).slice(-2);
+  return y + m + d + '_' + h + min;
+}
+
+var runExport = function(image, region, smartBaseName) {
+  var userScale = parseInt(txtScale.getValue()) || 30; // Читаем Scale из интерфейса
+  var userPrefix = txtExportName.getValue();
+  var finalName = (userPrefix === 'RS_Result') ? smartBaseName : userPrefix;
+  var fileName = finalName + '_' + getReadableTimestamp();
+  
+  var exportGeom = (region && typeof region.geometry === 'function') ? region.geometry() : region;
+  
+  if(chkToDrive.getValue()) {
+    Export.image.toDrive({
+      image: image, description: fileName + '_Drive', folder: 'GEE_VienTham',
+      scale: userScale, region: exportGeom, maxPixels: 1e13, shardSize: 256
+    });
+    addLog('🚀 Сформирована задача Drive (Scale: '+userScale+'m): ' + fileName);
+  }
+  if(chkToAsset.getValue()) {
+    Export.image.toAsset({
+      image: image, description: fileName + '_Asset', assetId: fileName,
+      scale: userScale, region: exportGeom, maxPixels: 1e13
+    });
+    addLog('🚀 Сформирована задача Asset (Scale: '+userScale+'m): ' + fileName);
+  }
+};
+
+// =====================================================================
+// 4. NÚT XỬ LÝ CHÍNH
+// =====================================================================
+var btnProcessFeatures = ui.Button({
+  label: '⚙️ ШАГ 3: НАЧАТЬ ВЫЧИСЛЕНИЯ', disabled: true,
+  style: {color: 'black', backgroundColor: '#e67e22', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var timeStr = new Date().toLocaleTimeString('vi-VN', {hour12:false});
+    var mode = selectMode.getValue();
+    var isBatchMode = (typeof processMode !== 'undefined' && processMode.getValue() === 'Обрабатывать каждую область отдельно (Batch)');
+    var processingRegion = isBatchMode ? global_ROI.geometry(100).bounds() : getWorkingGeom();
+    
+    addLog('--- ПРОЦЕСС ОБРАБОТКИ (' + timeStr + ') ---');
+    addLog('Режим: ' + mode);
+    
+    var workingCol = global_Collection;
+    var selectedBands = []; pcaCbList.forEach(function(cb) { if(cb.getValue()) selectedBands.push(cb.getLabel()); });
+    var selectedIndices = []; idxCheckboxes.forEach(function(cb) { if(cb.getValue()) selectedIndices.push(cb.indexID); });
+
+    // --- 1. CHẾ ĐỘ PCA CHUỖI THỜI GIAN ĐA ĐẶC TRƯNG ---
+    // if (mode === 'PCA для временных рядов (Каналы/Индексы)') {
+    //   if(selectedBands.length === 0 && selectedIndices.length === 0) return alert('Пожалуйста, выберите хотя бы 1 канал или 1 индекс!');
+      
+    //   var colToProcess = workingCol;
+      
+    if (mode === 'PCA для временных рядов (Каналы/Индексы)') {
+      if(selectedBands.length === 0 && selectedIndices.length === 0) return alert('Пожалуйста, выберите хотя бы 1 канал или 1 индекс!');
+      
+      var colToProcess = workingCol;
+
+      // =================================================================
+      // TỰ ĐỘNG GỘP ẢNH CÙNG NGÀY (DAILY MOSAIC) ĐỂ CHỐNG LẶP BAND
+      // =================================================================
+      var colWithDate = colToProcess.map(function(img) {
+         // Trích xuất ngày chụp (YYYY-MM-DD)
+         var dStr = ee.Algorithms.If(img.get('system:time_start'), img.date().format('YYYY-MM-DD'), 'NoDate');
+         return img.set('date_str', dStr);
+      });
+      
+      var uniqueDates = ee.List(colWithDate.aggregate_array('date_str')).distinct();
+      
+      colToProcess = ee.ImageCollection.fromImages(uniqueDates.map(function(dStr) {
+         var dailyCol = colWithDate.filter(ee.Filter.eq('date_str', dStr));
+         var first = dailyCol.first();
+         // Hàm mosaic() sẽ chập các ảnh liền kề (Path/Row) chụp cùng ngày thành 1 ảnh liền mạch
+         return dailyCol.mosaic()
+                        .copyProperties(first, first.propertyNames())
+                        .set('system:time_start', first.get('system:time_start'));
+      }));
+      if (chkSeamFix.getValue()) {
+        var stepNum = parseInt(txtSeamNum.getValue());
+        var stepUnit = selSeamUnit.getValue();
+        addLog('🛠️ Объединение снимков для устранения швов каждые ' + stepNum + ' ' + stepUnit + '...');
+        
+        var startD = ee.Date(workingCol.sort('system:time_start').first().get('system:time_start'));
+        var endD = ee.Date(workingCol.sort('system:time_start', false).first().get('system:time_start'));
+        var diff = endD.difference(startD, stepUnit).ceil().max(1);
+        
+        colToProcess = ee.ImageCollection(ee.List.sequence(0, diff).map(function(m) {
+          var d = startD.advance(ee.Number(m).multiply(stepNum), stepUnit);
+          var stepCol = workingCol.filterDate(d, d.advance(stepNum, stepUnit));
+          return ee.Algorithms.If(stepCol.size().gt(0), stepCol.median().set('system:time_start', d.millis()).set('empty', 0), ee.Image().set('empty', 1));
+        })).filter(ee.Filter.eq('empty', 0));
+      }
+
+      if(chkInterpolate.getValue()) colToProcess = interpolateGaps(colToProcess, processingRegion);
+      
+      // Gộp Band + Chỉ số cho từng ngày (Có bẫy lỗi ngày tháng)
+      var inputStackCol = colToProcess.map(function(img) {
+        var env = buildEnv(img);
+        
+        // Bẫy lỗi: Kiểm tra xem ảnh có system:time_start không. Nếu không, gán tên ngày tạm.
+        var timeValue = img.get('system:time_start');
+        var dateStr = ee.String(ee.Algorithms.If(
+          ee.Algorithms.IsEqual(timeValue, null),
+          'MissingDate',
+          img.date().format('YYYYMMdd')
+        ));
+        
+        var out = ee.Image();
+        
+        if(selectedBands.length > 0) out = out.addBands(img.select(selectedBands));
+        for(var i=0; i<selectedIndices.length; i++) {
+          out = out.addBands(img.expression(currentFormulas[selectedIndices[i]].formula, env).rename(selectedIndices[i]));
+        }
+        
+        out = out.select(out.bandNames().remove('constant'));
+        // Đổi tên các band với đuôi là ngày tháng
+        var renamedBands = out.bandNames().map(function(b) { return ee.String(b).cat('_').cat(dateStr); });
+        
+        // Trả về ảnh với tên đã định dạng và lưu lại thời gian cũ
+        return out.rename(renamedBands).set('system:time_start', timeValue);
+      });
+      
+      var stack = inputStackCol.toBands(); 
+      addLog('⏳ Подготовка блока входных данных по времени...');
+      // =====================================================================
+      // KHỐI CHẨN ĐOÁN DỮ LIỆU ĐẦU VÀO PCA (DEBUG INFO - TỐI ƯU HÓA RAM)
+      // =====================================================================
+      colToProcess.size().evaluate(function(imgCount, err) {
+        if (err) return addLog('❌ Ошибка подсчета снимков: ' + err);
+                // Tính nhẩm bằng JavaScript, không bắt GEE phải đếm
+        var featsPerImg = selectedBands.length + selectedIndices.length;
+        var totalBands = imgCount * featsPerImg;
+        
+        addLog('📊 --- ДЕТАЛЬНАЯ ИНФОРМАЦИЯ О ВХОДНЫХ ДАННЫХ PCA ---');
+        addLog('Количество снимков (после объединения швов): ' + imgCount);
+        addLog('Признаков (Каналы + Индексы) на 1 снимок: ' + featsPerImg);
+        addLog('Общее количество каналов в финальном стеке: ' + totalBands);
+        
+        if (totalBands > 150) {
+            addLog('⚠️ ВНИМАНИЕ: Стек содержит ' + totalBands + ' каналов!');
+            addLog('💡 Если происходит сбой (User memory limit exceeded), вам нужно:');
+            addLog('1. Снять галочки с лишних индексов (оставить 2-3 главных, например NDVI).');
+            addLog('2. Снять галочку [Отображать входной слой на карте].');
+            addLog('3. Увеличить Scale экспорта до 100м или 250м.');
+        }
+      });
+     // =====================================================================
+      var workGeom = typeof getWorkingGeom === 'function' ? getWorkingGeom() : processingRegion;
+      var smartName = 'PCA_TS';
+
+      // =====================================================================
+      // TÁCH RỜI XUẤT TASK KHỎI LỆNH HIỂN THỊ MAP (TRÁNH LỖI TRÀN RAM CHẶN ĐỨNG)
+      // =====================================================================
+
+      // 1. TẠO TASK EXPORT LAYER ĐẦU VÀO (GỘP TOÀN BỘ) TRƯỚC TIÊN
+      if (chkToDrive.getValue() || chkToAsset.getValue()) {
+         var inputExportName = smartName + '_INPUT_' + timeStr.replace(/:/g, '');
+         if (typeof runExport === 'function') runExport(stack.clip(workGeom), workGeom, inputExportName);
+         addLog('🚀 Автоматически создана задача экспорта [PCA_TS_INPUT] на Drive/Asset!');
+      }
+
+      // 2. HIỂN THỊ MAP TÙY CHỌN (Gây tràn RAM thì đã có Task ở trên gánh)
+      if (chkShowInput.getValue()) {
+        addLog('⚠️ Примечание: Отображение Input Time-Series на карте может вызвать переполнение RAM. Рекомендуется использовать экспорт!');
+        Map.addLayer(stack.clip(workGeom), {}, '[PCA_TS_INPUT] Полное объединение - ' + timeStr, false);
+      }
+
+      // 3. TÍNH TOÁN PCA KHÔNG GIAN
+      // Читаем пользовательский масштаб
+      var userScale = parseInt(txtScale.getValue()) || 30;
+      
+      // Передаем userScale в самом конце аргументов
+      global_FinalFeatureImage = runAdvancedPCA(stack, stack.bandNames(), parseInt(txtPCA.getValue()), processingRegion, chkZScore.getValue(), chkMinMax.getValue(), userScale);
+      // global_FinalFeatureImage = runAdvancedPCA(stack, stack.bandNames(), parseInt(txtPCA.getValue()), processingRegion, chkZScore.getValue(), chkMinMax.getValue());
+
+      // 4. TẠO TASK EXPORT LAYER KẾT QUẢ PCA (Đẩy ra ngoài hàm evaluate)
+      if (chkToDrive.getValue() || chkToAsset.getValue()) {
+         var resultExportName = smartName + '_RESULT_' + timeStr.replace(/:/g, '');
+         if (typeof runExport === 'function') runExport(global_FinalFeatureImage.clip(workGeom), workGeom, resultExportName);
+         addLog('🚀 Автоматически создана задача экспорта [PCA_TS_RESULT]! Откройте вкладку Tasks справа для запуска.');
+      }
+
+      // 5. EVALUATE CHỈ DÙNG ĐỂ BÁO CÁO LOG VÀ VẼ MAP (Nếu tràn RAM thì quá trình Export vẫn an toàn)
+      global_FinalFeatureImage.bandNames().size().evaluate(function(size, err) {
+        if (err) {
+            addLog('⚠️ Карта слишком тяжелая для отображения: ' + err);
+            addLog('💡 Не волнуйтесь! Файл безопасно отправлен во вкладку Tasks, просто перейдите туда и нажмите Run.');
+            return;
+        }
+        addLog('✔️ Вычисления завершены! Слой результатов содержит ' + size + ' каналов (PCA).');
+        if (chkShowResult.getValue()) {
+          Map.addLayer(global_FinalFeatureImage.clip(workGeom), {bands: ['PC_1', 'PC_2', 'PC_1'], min: chkMinMax.getValue()?0:-2, max: chkMinMax.getValue()?1:2}, 'PCA_TS_Result_' + timeStr, true);
+        }
+      });
+
+      return; 
+    }
+  
+    // --- 2. CÁC CHẾ ĐỘ THÔNG THƯỜNG ---
+    var baseImage;
+    
+    if (mode === 'Обработка снимка по ID') {
+      var customID = (txtCustomImgID.getValue() || '').trim();
+      if (!customID) return alert('Пожалуйста, введите ID снимка!');
+      baseImage = ee.Image(workingCol.filter(ee.Filter.eq('system:index', customID)).first());
+    } else if (mode === '1 Лучший снимок (Минимум облаков)') {
+      baseImage = ee.Image(workingCol.sort('CLOUD').first());
+    } else {
+      baseImage = workingCol.median();
+    }
+
+    if (chkShowInput.getValue()) {
+      baseImage.bandNames().evaluate(function(bns) {
+        if(bns && bns.length > 0) {
+          var isRadarInput = bns.indexOf('VV') > -1;
+          var vizBands = isRadarInput ? ['VV', 'VH', 'VV'] : (bns.indexOf('RED') > -1 ? ['RED', 'GREEN', 'BLUE'] : bns.slice(0, Math.min(3, bns.length)));
+          var vMin = isRadarInput ? -25 : 0; var vMax = isRadarInput ? 0 : 0.3;
+          
+          Map.addLayer(baseImage.clip(global_ROI), {bands: vizBands, min: vMin, max: vMax}, 'Input_' + mode.split(' ')[0] + '_' + timeStr, false);
+        }
+      });
+    }
+
+    var colWithIndices = workingCol;
+    var indexImage = ee.Image();
+    
+    if(selectedIndices.length > 0) {
+      addLog('Вычисление ' + selectedIndices.length + ' индексов...');
+      var env = buildEnv(baseImage);
+      var tempImg = ee.Image();
+      for(var j=0; j<selectedIndices.length; j++) tempImg = tempImg.addBands(baseImage.expression(currentFormulas[selectedIndices[j]].formula, env).rename(selectedIndices[j]));
+      indexImage = tempImg.select(tempImg.bandNames().remove('constant'));
+      
+      if (mode === 'Time-Series (Медиана)' || chkStats.getValue()) {
+        colWithIndices = workingCol.map(function(img) {
+          var e = buildEnv(img);
+          var t = ee.Image();
+          for(var k=0; k<selectedIndices.length; k++) t = t.addBands(img.expression(currentFormulas[selectedIndices[k]].formula, e).rename(selectedIndices[k]));
+          return img.addBands(t.select(t.bandNames().remove('constant')));
+        });
+      }
+    }
+
+    var statsImage = ee.Image();
+    
+    if(mode === 'Time-Series (Медиана)' && chkStats.getValue()) {
+      addLog('Вычисление статистики временного ряда...');
+      var countImg = colWithIndices.select(0).reduce(ee.Reducer.count()).rename('Valid_Pixel_Count');
+      var reducers = ee.Reducer.minMax().combine(ee.Reducer.mean().unweighted(), '', true).combine(ee.Reducer.stdDev().unweighted(), '', true);
+      statsImage = countImg.addBands(colWithIndices.reduce(reducers));
+    }
+
+    var pcaImage = ee.Image();
+    if(chkPCA.getValue()) {
+      var userScale = parseInt(txtScale.getValue()) || 30;
+      if (selectedBands.length === 0) return alert('Каналы для пространственного PCA не выбраны!');
+      pcaImage = runAdvancedPCA(baseImage, ee.List(selectedBands), parseInt(txtPCA.getValue()), processingRegion, chkZScore.getValue(), chkMinMax.getValue(), userScale);
+    }
+    // if(chkPCA.getValue()) {
+    //   if (selectedBands.length === 0) return alert('Каналы для пространственного PCA не выбраны!');
+    //   pcaImage = runAdvancedPCA(baseImage, ee.List(selectedBands), parseInt(txtPCA.getValue()), processingRegion, chkZScore.getValue(), chkMinMax.getValue());
+    // }
+
+    global_FinalFeatureImage = baseImage;
+    
+    if(indexImage.bandNames().length() !== 0) global_FinalFeatureImage = global_FinalFeatureImage.addBands(indexImage);
+    if(statsImage.bandNames().length() !== 0) global_FinalFeatureImage = global_FinalFeatureImage.addBands(statsImage);
+    if(pcaImage.bandNames().length() !== 0) global_FinalFeatureImage = global_FinalFeatureImage.addBands(pcaImage);
+    
+    global_FinalFeatureImage.bandNames().evaluate(function(bNames, error) {
+      if (error || !bNames) return addLog('❌ ОШИБКА: ' + error); 
+      addLog('✔️ Готово! Синтезированный слой результатов содержит ' + bNames.length + ' каналов.');
+      
+      // TẠO TÊN THÔNG MINH CHO LAYER VÀ EXPORT
+      var isRadar = bNames.indexOf('VV') > -1;
+      var sensorStr = isRadar ? 'S1' : 'Opt';
+      var modeShort = mode === '1 Лучший снимок (Минимум облаков)' ? 'Best' : (mode.indexOf('Time-Series') > -1 ? 'TS' : 'ID');
+      var featStr = selectedBands.concat(selectedIndices).slice(0, 3).join('-'); // Lấy 3 band đại diện
+      
+      var smartName = sensorStr + '_' + modeShort + '_' + featStr;
+      var workGeom = getWorkingGeom(); // <--- GỌI HÀM KHÔNG GIAN ĐỘNG
+      
+      if (chkShowResult.getValue()) {
+        Map.addLayer(global_FinalFeatureImage.clip(workGeom), {}, 'KQ_' + smartName + '_' + timeStr, false);
+        
+        if(chkPCA.getValue() || mode === 'PCA для временных рядов (Каналы/Индексы)') {
+          var visBands2 = (bNames.indexOf('PC_3') > -1) ? ['PC_1', 'PC_2', 'PC_3'] : (bNames.indexOf('PC_2') > -1 ? ['PC_1', 'PC_2', 'PC_1'] : ['PC_1', 'PC_1', 'PC_1']);
+          Map.addLayer(global_FinalFeatureImage.clip(workGeom), {bands: visBands2, min: chkMinMax.getValue()?0:-2, max: chkMinMax.getValue()?1:2}, 'PCA_Vis_' + smartName, true);
+        }
+      }
+      
+      // Kích hoạt Xuất file với ranh giới đã được mở rộng
+      if (typeof runExport === 'function') runExport(global_FinalFeatureImage.clip(workGeom), workGeom, smartName);
+    });
+  }
+});
+
+mod3.add(btnProcessFeatures);
+mainPanel.add(mod3);
+
+// =====================================================================
+// ИНСТРУМЕНТ ДИАГНОСТИКИ ОБЛАЧНЫХ АРТЕФАКТОВ (CLOUD ARTIFACT DIAGNOSTIC)
+// =====================================================================
+var pnlDiagnose = ui.Panel({style: {border: '2px dashed #e67e22', padding: '8px', margin: '10px 0', backgroundColor: '#fdf2e9'}});
+pnlDiagnose.add(ui.Label('🔍 Инструмент диагностики облачных артефактов', {fontWeight: 'bold', color: '#d35400'}));
+pnlDiagnose.add(ui.Label('Выберите конкретный слой и каналы для проверки корреляции с [Количеством чистых наблюдений].', {fontSize: '11px', color: 'gray'}));
+
+// --- 1. GIAO DIỆN CHỌN LAYER VÀ BANDS ---
+var selDiagLayer = ui.Select({placeholder: 'Выберите слой для диагностики...', style: {stretch: 'horizontal'}});
+
+// NÚT CHỌN/BỎ CHỌN TẤT CẢ
+var chkSelectAllDiag = ui.Checkbox('☑ Выбрать все / Отменить выбор каналов', true);
+chkSelectAllDiag.onChange(function(val) {
+  diagBandCbList.forEach(function(cb) { cb.setValue(val, false); });
+});
+
+var bandScrollDiag = ui.Panel({style: {height: '120px', border: '1px solid #ccc', margin: '5px 0', backgroundColor: '#fff'}});
+var diagBandCbList = [];
+
+var btnRefreshDiag = ui.Button({
+  label: '🔄 Загрузить список слоев',
+  style: {color: 'black', backgroundColor: '#ecf0f1'},
+  onClick: function() {
+    var layers = Map.layers(); 
+    var names = [];
+    for (var i = 0; i < layers.length(); i++) {
+      var lyrName = layers.get(i).getName();
+      if (lyrName.indexOf('Clear_Obs_Count') === -1 && lyrName.indexOf('ROI') === -1) {
+        names.push(lyrName);
+      }
+    }
+    selDiagLayer.items().reset(names);
+    if(names.length > 0) selDiagLayer.setValue(names[names.length - 1]);
+  }
+});
+
+selDiagLayer.onChange(function(lyrName) {
+  bandScrollDiag.clear(); diagBandCbList = [];
+  var layers = Map.layers();
+  for (var i = 0; i < layers.length(); i++) {
+    if (layers.get(i).getName() === lyrName) {
+      layers.get(i).getEeObject().bandNames().evaluate(function(bns) {
+        if(!bns) return;
+        bns.forEach(function(b) {
+          if (b.match(/(QA|MSK|constant)/i)) return;
+          var cb = ui.Checkbox({label: b, value: true}); 
+          diagBandCbList.push(cb); 
+          bandScrollDiag.add(cb);
+        });
+      });
+      break;
+    }
+  }
+});
+
+pnlDiagnose.add(ui.Panel([btnRefreshDiag, selDiagLayer], ui.Panel.Layout.Flow('horizontal')));
+pnlDiagnose.add(ui.Label('Выберите каналы для проверки:', {fontSize: '11px', fontWeight: 'bold'}));
+pnlDiagnose.add(chkSelectAllDiag); // Thêm nút chọn tất cả vào UI
+pnlDiagnose.add(bandScrollDiag);
+
+// --- 2. KHUNG HIỂN THỊ KẾT QUẢ ---
+var pnlDiagResultBox = ui.Panel({style: {backgroundColor: '#fdf2e9'}});
+pnlDiagnose.add(pnlDiagResultBox);
+
+// --- 3. NÚT CHẠY THUẬT TOÁN (ONE-PASS MATH OPTIMIZATION) ---
+var btnRunDiagnose = ui.Button({
+  label: '🕵️ ОБНАРУЖИТЬ АРТЕФАКТЫ В ВЫБРАННЫХ КАНАЛАХ',
+  style: {color: 'black', backgroundColor: '#e67e22', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var lyrName = selDiagLayer.getValue();
+    if (!lyrName) return alert('Пожалуйста, выберите слой для проверки!');
+    if (!global_Collection || !global_ROI) return alert('Исходные данные (Collection) не найдены. Сначала выполните Модуль 1 и 2!');
+    
+    var selectedBands = [];
+    diagBandCbList.forEach(function(cb) { if(cb.getValue()) selectedBands.push(cb.getLabel()); });
+    if(selectedBands.length === 0) return alert('Пожалуйста, выберите хотя бы 1 канал для диагностики!');
+
+    addLog('--- СКАНИРОВАНИЕ ОБЛАЧНЫХ АРТЕФАКТОВ ---');
+    // 1. Создание слоя подсчета чистых наблюдений (Observation Count) из исходной Collection
+    var obsCount = global_Collection.select(0).count().rename('Obs_Count').toFloat();
+    
+    // 2. Получение списка текущих каналов/индексов/PC
+    var bandsToCheck = global_FinalFeatureImage.bandNames();
+    
+    // Создание объединенного изображения из Obs_Count и всех проверяемых каналов
+    var combinedCheckImg = obsCount.addBands(global_FinalFeatureImage);
+    
+    // Отображение слоя количества наблюдений на карте для визуальной оценки
+    Map.addLayer(obsCount.clip(global_ROI.geometry()), {min: 0, max: global_Collection.size().getInfo()/2, palette: ['red', 'yellow', 'green']}, '🔍 Clear_Obs_Count', false);
+    addLog('✔️ Включен слой [Clear_Obs_Count] (Красный = Мало наблюдений/Много облаков).');
+
+    var inputImg = null;
+    var layers = Map.layers();
+    for (var i = 0; i < layers.length(); i++) {
+      if (layers.get(i).getName() === lyrName) { 
+        inputImg = layers.get(i).getEeObject().select(selectedBands); 
+        break; 
+      }
+    }
+    
+    pnlDiagResultBox.clear();
+    var waitLabel = ui.Label('⏳ Супер-быстрое вычисление корреляции (' + selectedBands.length + ' каналов)...', {color: '#d35400', fontWeight: 'bold'});
+    pnlDiagResultBox.add(waitLabel);
+    
+    // TẠO BIẾN TOÁN HỌC
+    var obsCount = global_Collection.map(function(img) { return img.select([0]).mask().rename('Obs_Count'); }).sum().toFloat();
+    
+    var X = obsCount.rename('Obs_X');
+    var XX = X.multiply(X).rename('Obs_XX');
+    var Y = inputImg;
+    var YY = Y.multiply(Y).rename(selectedBands.map(function(b) { return b + '_YY'; }));
+    var XY = Y.multiply(X).rename(selectedBands.map(function(b) { return b + '_XY'; }));
+    
+    // Gộp tất cả vào 1 bức ảnh duy nhất
+    var multiBandImg = ee.Image.cat([X, XX, Y, YY, XY]);
+
+    addLog('✔️ Оптимизация: Выполнение 1 пакетного запроса вместо ' + selectedBands.length + '...');
+
+    // CHẠY DUY NHẤT 1 LỆNH REDUCEREGION (Giải quyết triệt để lỗi Too many concurrent aggregations)
+    multiBandImg.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: global_ROI.geometry(),
+      scale: 100, 
+      maxPixels: 1e13,
+      tileScale: 16,
+      bestEffort: true
+    }).evaluate(function(res, err) {
+      if (err || !res) {
+        var errMsg = '❌ Ошибка вычисления: ' + err;
+        waitLabel.setValue(errMsg);
+        return addLog(errMsg);
+      }
+      
+      // GIẢI MÃ TOÁN HỌC TRÊN TRÌNH DUYỆT (Client-side)
+      var meanX = Number(res['Obs_X']) || 0;
+      var meanXX = Number(res['Obs_XX']) || 0;
+      var varX = Math.max(meanXX - (meanX * meanX), 0); // Tránh lỗi số âm vi phân
+      var stdX = Math.sqrt(varX);
+
+      var results = [];
+      selectedBands.forEach(function(b) {
+        var meanY = Number(res[b]) || 0;
+        var meanYY = Number(res[b + '_YY']) || 0;
+        var meanXY = Number(res[b + '_XY']) || 0;
+        
+        var varY = Math.max(meanYY - (meanY * meanY), 0);
+        var stdY = Math.sqrt(varY);
+        
+        var covXY = meanXY - (meanX * meanY);
+        var r = 0;
+        
+        if (stdX > 0 && stdY > 0) {
+          r = covXY / (stdX * stdY);
+        }
+        
+        if (!isNaN(r)) {
+          results.push({ band: b, r: r, absR: Math.abs(r) });
+        }
+      });
+      
+      results.sort(function(a, b) { return b.absR - a.absR; });
+      
+      var outText = "====== ОТЧЕТ ДИАГНОСТИКИ ======\n";
+      outText += "Слой: " + lyrName + "\n";
+      outText += "(|R| > 0.15 = риск наличия артефактов облаков)\n\n";
+      
+      // var toxicBands = [];
+      // results.forEach(function(r) {
+      //   var status = '🟢 Чисто';
+      //   if (r.absR > 0.3) { status = '🔴 Токсично'; toxicBands.push(r.band); }
+      //   else if (r.absR > 0.2) { status = '🟡 Предупрежд.'; }
+      //   outText += status + " | " + r.band + " : R = " + r.r.toFixed(3) + "\n";
+      // });
+      
+      var toxicBands = [];
+      results.forEach(function(r) {
+        var status = '🟢 Чисто';
+        // Siết chặt ngưỡng cảnh báo tại đây:
+        if (r.absR > 0.15) { status = '🔴 Токсично'; toxicBands.push(r.band); }
+        else if (r.absR > 0.1) { status = '🟡 Предупрежд.'; }
+        outText += status + " | " + r.band + " : R = " + r.r.toFixed(3) + "\n";
+      });
+      
+      outText += "\n================================\n";
+      if (toxicBands.length > 0) {
+        outText += "⚠️ Снимите галочки со следующих каналов перед классификацией:\n👉 " + toxicBands.join(', ');
+      } else {
+        outText += "🎉 Отлично! Все выбранные каналы чистые.";
+      }
+      
+      pnlDiagResultBox.clear();
+      var lblDiagRes = ui.Label(outText, {whiteSpace: 'pre', fontFamily: 'monospace', fontSize: '11px', backgroundColor: '#eafaf1', padding: '8px', border: '1px solid #27ae60'});
+      pnlDiagResultBox.add(lblDiagRes);
+      addLog('✔️ Супер-быстрая диагностика завершена!');
+    });
+  }
+});
+
+pnlDiagnose.add(btnRunDiagnose);
+mainPanel.add(pnlDiagnose);
+// =====================================================================
+// MODULE 4: АНАЛИЗ ТРЕНДОВ И ИЗМЕНЕНИЙ (PRO TREND ANALYSIS)
+// =====================================================================
+var mod4 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#e8f8f5'}});
+mod4.add(ui.Label('4. АНАЛИЗ ТРЕНДОВ (TREND ANALYSIS)', {fontWeight: 'bold', color: '#16a085'}));
+
+mod4.add(ui.Label('Линейная регрессия. Фильтрация ненужных параметров для предотвращения загромождения каналов.', {fontSize: '11px', color: 'gray'}));
+
+// Giao diện chọn Đa Band / Chỉ số
+var pnlTrendSetup = ui.Panel({style: {shown: false, margin: '10px 0'}});
+var trendScrollPanel = ui.Panel({style: {height: '120px', border: '1px solid #ccc', backgroundColor: '#ffffff'}});
+var chkTrendSelectAll = ui.Checkbox('☑ Выбрать все / Отменить выбор', false);
+var trendCbList = [];
+
+chkTrendSelectAll.onChange(function(val) { 
+  trendCbList.forEach(function(cb) { cb.setValue(val, false); }); 
+});
+
+var btnLoadTrend = ui.Button({
+  label: '🔄 ЗАГРУЗИТЬ СПИСОК КАНАЛОВ И ИНДЕКСОВ',
+  style: {color: 'black', backgroundColor: '#ecf0f1', stretch: 'horizontal'},
+  onClick: function() {
+    if(!global_Collection) return alert('Сначала зафиксируйте данные в Модуле 2!');
+    
+    trendScrollPanel.clear(); trendCbList = [];
+    trendScrollPanel.add(ui.Label('⏳ Загрузка...'));
+    
+    var baseImg = ee.Image(global_Collection.first());
+    baseImg.bandNames().evaluate(function(bns) {
+      trendScrollPanel.clear();
+      var allOptions = bns;
+      if (typeof currentFormulas !== 'undefined' && Object.keys(currentFormulas).length > 0) {
+        allOptions = allOptions.concat(Object.keys(currentFormulas));
+      }
+      allOptions.forEach(function(opt) {
+        if (opt.indexOf('QA') === -1 && opt.indexOf('MSK') === -1 && opt.match(/(B01|B09|B10|AEROSOL|cloud)/i) === null) {
+          var cb = ui.Checkbox({label: opt, value: false});
+          trendCbList.push(cb); trendScrollPanel.add(cb);
+        }
+      });
+      pnlTrendSetup.style().set('shown', true);
+    });
+  }
+});
+
+pnlTrendSetup.add(ui.Label('Выберите признаки для анализа:', {fontWeight: 'bold'})).add(chkTrendSelectAll).add(trendScrollPanel);
+mod4.add(btnLoadTrend).add(pnlTrendSetup);
+
+// THÊM: Bảng tùy chọn Thông số đầu ra (Stats Options)
+var pnlTrendStats = ui.Panel({style: {margin: '5px 0', padding: '5px', border: '1px dashed #16a085'}});
+pnlTrendStats.add(ui.Label('Настройки выходных параметров (Фильтрация для уменьшения размера файла):', {fontWeight: 'bold', fontSize: '11px'}));
+
+var chkScale = ui.Checkbox('Scale (Уклон/Основной тренд)', true); // Mặc định bật
+var chkOffset = ui.Checkbox('Offset (Смещение)', false);
+var chkCorr = ui.Checkbox('Corr (Корреляция)', false);
+var chkR2 = ui.Checkbox('R² (Коэффициент детерминации)', false);
+var chkPVal = ui.Checkbox('p-value (P-значение/Достоверность)', false);
+
+pnlTrendStats.add(ui.Panel([chkScale, chkOffset], ui.Panel.Layout.Flow('horizontal')));
+pnlTrendStats.add(ui.Panel([chkCorr, chkR2, chkPVal], ui.Panel.Layout.Flow('horizontal')));
+mod4.add(pnlTrendStats);
+
+var chkTrendExport = ui.Checkbox('Экспорт результатов (Export to Drive/Asset)', false);
+mod4.add(chkTrendExport);
+
+var btnRunTrend = ui.Button({
+  label: '📈 ЗАПУСТИТЬ АНАЛИЗ ТРЕНДОВ',
+  style: {color: 'black', backgroundColor: '#1abc9c', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var targets = [];
+    trendCbList.forEach(function(cb) { if(cb.getValue()) targets.push(cb.getLabel()); });
+    
+    if (targets.length === 0) return alert('Пожалуйста, выберите хотя бы 1 канал/индекс!');
+    if (!chkScale.getValue() && !chkOffset.getValue() && !chkCorr.getValue() && !chkR2.getValue() && !chkPVal.getValue()) {
+      return alert('Пожалуйста, выберите хотя бы 1 выходной параметр (Scale, Offset, R²...)');
+    }
+    if (!global_Collection) return alert('Данные не готовы!');
+    
+    addLog('--- НАЧАЛО АНАЛИЗА ТРЕНДОВ ---');
+    
+    // 1. Gộp toàn bộ Band gốc + Chỉ số Target + Band Thời gian 't'
+    var trendCol = global_Collection.map(function(img) {
+      var t = ee.Image(img.date().difference(ee.Date('1970-01-01'), 'year')).rename('t').toFloat();
+      var indices = ee.Image();
+      
+      for(var i=0; i<targets.length; i++) {
+        var tg = targets[i];
+        if (typeof currentFormulas !== 'undefined' && currentFormulas[tg]) {
+          indices = indices.addBands(img.expression(currentFormulas[tg].formula, buildEnv(img)).rename(tg));
+        }
+      }
+      var finalIndices = indices.bandNames().length().gt(0) ? indices.select(indices.bandNames().remove('constant')) : ee.Image();
+      return img.addBands(t).addBands(finalIndices).copyProperties(img, ['system:time_start']);
+    });
+    
+    // 2. Chạy Linear Fit & Pearson Correlation (THUẬT TOÁN ĐƯỢC TỐI ƯU HÓA TÙY CHỌN)
+    var finalTrendImg = ee.Image();
+    
+    var needsLinear = chkScale.getValue() || chkOffset.getValue();
+    var needsPearson = chkCorr.getValue() || chkR2.getValue() || chkPVal.getValue();
+
+    for (var i = 0; i < targets.length; i++) {
+      var tg = targets[i];
+      var targetBands = [];
+      
+      // Chạy Linear Fit nếu có yêu cầu Scale hoặc Offset
+      if (needsLinear) {
+        var fit = trendCol.select(['t', tg]).reduce(ee.Reducer.linearFit()); 
+        if (chkScale.getValue()) targetBands.push(fit.select('scale').rename(tg + '_scale'));
+        if (chkOffset.getValue()) targetBands.push(fit.select('offset').rename(tg + '_offset'));
+      }
+      
+      // Chạy Pearson nếu có yêu cầu Corr, R2, hoặc p-value
+      if (needsPearson) {
+        var corr = trendCol.select(['t', tg]).reduce(ee.Reducer.pearsonsCorrelation()); 
+        if (chkCorr.getValue()) targetBands.push(corr.select('correlation').rename(tg + '_corr'));
+        if (chkPVal.getValue()) targetBands.push(corr.select('p-value').rename(tg + '_p_val'));
+        if (chkR2.getValue()) targetBands.push(corr.select('correlation').pow(2).rename(tg + '_R2'));
+      }
+      
+      // Gộp các thông số của 1 mục tiêu lại
+      var targetTrend = targetBands[0];
+      for(var k=1; k<targetBands.length; k++) { targetTrend = targetTrend.addBands(targetBands[k]); }
+
+      if (i === 0) finalTrendImg = targetTrend; 
+      else finalTrendImg = finalTrendImg.addBands(targetTrend);
+    }
+
+    // --- CẢI TIẾN: TẠO ẢNH ĐẦU KỲ & CUỐI KỲ KHÔNG VẾT CẮT (MOSAIC) ---
+    var startD = ee.Date(trendCol.sort('system:time_start', true).first().get('system:time_start'));
+    var endD = ee.Date(trendCol.sort('system:time_start', false).first().get('system:time_start'));
+    
+    // Tạo Mosaic 30 ngày để phủ kín vùng (ROI)
+    var startImg = trendCol.filterDate(startD, startD.advance(30, 'day')).median();
+    var endImg = trendCol.filterDate(endD.advance(-30, 'day'), endD.advance(1, 'day')).median();
+
+    // 3. Hiển thị và Xuất dữ liệu
+    finalTrendImg.bandNames().size().evaluate(function(size, err) {
+      if (err) return addLog('❌ ОШИБКА: ' + err);
+      addLog('✔️ Успешно объединено ' + size + ' статистических каналов.');
+      
+      var tgName = targets.slice(0,3).join('-'); 
+      var shortName = 'Trend_' + tgName;
+      
+      // Hiển thị Layer Trend (Hệ số góc nếu có chọn Scale, nếu không thì hiện band đầu tiên)
+      var firstVizBand = finalTrendImg.bandNames().get(0).getInfo(); // Lấy tên band thực tế được sinh ra
+      var visTrend = { bands: [firstVizBand], min: -0.05, max: 0.05, palette: ['#d73027', '#fc8d59', '#fee08b', '#ffffbf', '#d9ef8b', '#91cf60', '#1a9850'] };
+      Map.addLayer(finalTrendImg.clip(global_ROI), visTrend, shortName + ' (All Stats)', false);
+      
+      // Hiển thị Layer đối chiếu Đầu - Cuối
+      startD.format('YYMMdd').evaluate(function(dS) {
+        endD.format('YYMMdd').evaluate(function(dE) {
+          startImg.bandNames().evaluate(function(bns) {
+            if(!bns) return;
+            var isRadar = bns.indexOf('VV') > -1;
+            var visImg = isRadar ? {bands:['VV','VH','VV'], min:-25, max:0} : {bands: (bns.indexOf('RED')>-1 ? ['RED','GREEN','BLUE'] : bns.slice(0,3)), min:0, max:0.3};
+            
+            Map.addLayer(startImg.clip(global_ROI), visImg, 'START_Mosaic_' + dS, false);
+            Map.addLayer(endImg.clip(global_ROI), visImg, 'END_Mosaic_' + dE, false);
+            Map.addLayer(finalTrendImg.clip(global_ROI), visTrend, shortName + ' (All Stats)', true);
+          });
+
+          // Logic Export
+          if (chkTrendExport.getValue()) {
+            var exportName = shortName + '_' + dS + '_' + dE;
+            Export.image.toDrive({
+              image: finalTrendImg.clip(global_ROI),
+              description: exportName,
+              folder: 'GEE_Trend_Results',
+              scale: 10,
+              region: global_ROI.geometry(),
+              maxPixels: 1e13
+            });
+            addLog('🚀 Экспорт: ' + exportName);
+          }
+        });
+      });
+      
+    });
+  }
+});
+mod4.add(btnRunTrend);
+mainPanel.add(mod4);
+// =====================================================================
+// MODULE 5: ВЫБОР ОПТИМАЛЬНЫХ ПРИЗНАКОВ И УПРАВЛЕНИЕ ВЫБОРКАМИ (V15 - ULTIMATE)
+// =====================================================================
+var mod5 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#fdfefe'}});
+mod5.add(ui.Label('5. ВЫБОРКА, ВЫБОР ПРИЗНАКОВ И ОБЪЕДИНЕНИЕ ДАННЫХ', {fontWeight: 'bold', color: '#c0392b'}));
+
+var drawingTools = Map.drawingTools();
+drawingTools.setShown(false);
+while (drawingTools.layers().length() > 0) { drawingTools.layers().remove(drawingTools.layers().get(0)); }
+
+var global_SampleData = null; 
+var global_BestJMBands = []; // Biến ngầm lưu trữ Top JM Bands
+
+// ==========================================
+// 5.1. УПРАВЛЕНИЕ КЛАССАМИ (CLASS MANAGER)
+// ==========================================
+var pnlClassManager = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#f4f6f6'}});
+pnlClassManager.add(ui.Label('A. Управление обучающей выборкой (Training Samples)', {fontWeight: 'bold', fontSize: '12px', color: '#2980b9'}));
+
+var txtLoadAsset = ui.Textbox({placeholder: 'Введите ссылку на Asset с выборкой...', style: {stretch: 'horizontal'}});
+var btnLoadAsset = ui.Button({
+  label: '📥 Восстановить выборку из Asset', style: {color: 'black', backgroundColor: '#bdc3c7'},
+  onClick: function() {
+    var path = txtLoadAsset.getValue();
+    if(!path) return alert('Пожалуйста, введите путь к Asset!');
+    var fc = ee.FeatureCollection(path);
+    
+    addLog('Загрузка и декодирование выборки из Asset...');
+    fc.evaluate(function(fCol, err) {
+      if(err || !fCol) return alert('Ошибка загрузки Asset! Проверьте путь.');
+      
+      // Xóa các lớp vẽ cũ trên map
+      while (drawingTools.layers().length() > 0) { drawingTools.layers().remove(drawingTools.layers().get(0)); }
+      classDict = {};
+      
+      // Giải mã GeoJSON từ Server về Client UI
+      var groups = {};
+      fCol.features.forEach(function(feat) {
+        var p = feat.properties;
+        var cName = p.class_name || 'Unknown';
+        var cId = p.class_id || 1;
+        var cColor = p.color || '#3498db';
+        
+        if (!groups[cName]) groups[cName] = { id: cId, color: cColor, geoms: [] };
+        if (feat.geometry) groups[cName].geoms.push(ee.Geometry(feat.geometry));
+      });
+      
+      Object.keys(groups).forEach(function(name) {
+        var g = groups[name];
+        var layer = ui.Map.GeometryLayer({geometries: g.geoms, name: name, color: g.color});
+        drawingTools.layers().add(layer);
+        classDict[name] = { id: g.id, color: g.color };
+      });
+      refreshClassList();
+      global_SampleData = fc;
+      
+      fc.aggregate_array('class_name').distinct().evaluate(function(cNames) {
+        if(cNames) { selTargetClass.items().reset(cNames); selTargetClass.setValue(cNames[0]); }
+      });
+      btnAnalyzeJM.setDisabled(false);
+      addLog('✔️ Успешно восстановлено ' + fCol.features.length + ' полигонов выборки на карту для редактирования!');
+    });
+  }
+});
+pnlClassManager.add(ui.Panel([txtLoadAsset, btnLoadAsset], ui.Panel.Layout.Flow('horizontal')));
+
+var txtClassName = ui.Textbox({placeholder: 'Имя класса...', style: {width: '100px'}});
+var txtClassValue = ui.Textbox({placeholder: 'ID...', value: '1', style: {width: '30px'}});
+var colorClass = ui.Textbox({placeholder: 'Цвет (Hex)', value: '#2ecc71', style: {width: '70px'}});
+var btnAddClass = ui.Button({label: '➕ Добавить класс', style: {color: 'black', backgroundColor: '#2ecc71'}});
+
+pnlClassManager.add(ui.Panel([ui.Label('Имя:'), txtClassName, ui.Label('ID:'), txtClassValue, ui.Label('Цвет:'), colorClass], ui.Panel.Layout.Flow('horizontal')));
+pnlClassManager.add(btnAddClass);
+
+var pnlClassList = ui.Panel({style: {margin: '10px 0'}});
+pnlClassManager.add(pnlClassList);
+
+var pnlDrawTools = ui.Panel([
+  ui.Button({label: '🛑 Остановить', style: {color: 'black', backgroundColor: '#ecf0f1'}, onClick: function() { drawingTools.stop(); }}),
+  ui.Button({label: '🔶 Полигон', style: {color: 'black', backgroundColor: '#ecf0f1'}, onClick: function() { drawingTools.setShape('polygon'); drawingTools.draw(); }}),
+  ui.Button({label: '🟦 Прямоугольник', style: {color: 'black', backgroundColor: '#ecf0f1'}, onClick: function() { drawingTools.setShape('rectangle'); drawingTools.draw(); }})
+], ui.Panel.Layout.Flow('horizontal'));
+pnlClassManager.add(pnlDrawTools);
+
+var classDict = {}; 
+
+function refreshClassList() {
+  pnlClassList.clear();
+  var layers = drawingTools.layers();
+  for (var i = 0; i < layers.length(); i++) {
+    var layer = layers.get(i);
+    var name = layer.getName();
+    var color = layer.getColor() || '#000000';
+    if (!classDict[name]) classDict[name] = { id: Object.keys(classDict).length + 1, color: color };
+    
+    var geoms = layer.geometries().length();
+    var colorBox = ui.Label(' ', {backgroundColor: classDict[name].color, padding: '8px 12px', border: '1px solid #333', margin: '0 8px 0 0'});
+    var infoLabel = ui.Label(name + ' (ID: ' + classDict[name].id + ') | ' + geoms + ' полигонов', {fontWeight: 'bold', margin: '4px 8px 0 0'});
+    var btnSelect = ui.Button({label: '✏️ Выбрать', style: {color: 'black', backgroundColor: '#ecf0f1', margin: '0 4px'}, onClick: (function(lyr) { return function() { drawingTools.setSelected(lyr); }; })(layer)});
+    var btnDelete = ui.Button({label: '❌', style: {color: 'black', backgroundColor: '#e74c3c', margin: '0 4px'}, onClick: (function(lyr, n) { return function() { drawingTools.layers().remove(lyr); delete classDict[n]; refreshClassList(); }; })(layer, name)});
+    pnlClassList.add(ui.Panel([colorBox, infoLabel, btnSelect, btnDelete], ui.Panel.Layout.Flow('horizontal'), {margin: '5px 0'}));
+  }
+}
+
+btnAddClass.onClick(function() {
+  var name = txtClassName.getValue();
+  var id = parseInt(txtClassValue.getValue());
+  var col = colorClass.getValue();
+  if (!name) return alert('Введите имя класса!');
+  if (classDict[name]) return alert('Имя класса уже существует!');
+  
+  var newLayer = ui.Map.GeometryLayer({geometries: [], name: name, color: col});
+  drawingTools.layers().add(newLayer);
+  classDict[name] = { id: id, color: col };
+  
+  txtClassValue.setValue(String(id + 1)); txtClassName.setValue('');
+  refreshClassList();
+});
+drawingTools.onDraw(refreshClassList); drawingTools.onEdit(refreshClassList); drawingTools.onErase(refreshClassList);
+
+var btnLockSamples = ui.Button({
+  label: '🔒 ЗАФИКСИРОВАТЬ ВЫБОРКУ (SAVE FEATURE COLLECTION)',
+  style: {color: 'black', backgroundColor: '#e67e22', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var layers = drawingTools.layers();
+    if (layers.length() === 0 && !global_SampleData) return alert('Нет выборок!');
+    
+    if (layers.length() > 0) {
+      var features = [];
+      for (var i = 0; i < layers.length(); i++) {
+        var layer = layers.get(i);
+        var name = layer.getName();
+        var id = classDict[name] ? classDict[name].id : (i+1);
+        var color = classDict[name] ? classDict[name].color : '#000000';
+        var geoms = layer.geometries();
+        for (var j = 0; j < geoms.length(); j++) {
+          features.push(ee.Feature(geoms.get(j), {'class_name': name, 'class_id': id, 'color': color}));
+        }
+      }
+      global_SampleData = ee.FeatureCollection(features);
+      addLog('✔️ Зафиксирована FeatureCollection из ' + features.length + ' полигонов.');
+      var cNames = Object.keys(classDict);
+      selTargetClass.items().reset(cNames);
+      if(cNames.length > 0) selTargetClass.setValue(cNames[0]);
+    }
+    btnAnalyzeJM.setDisabled(false);
+  }
+});
+pnlClassManager.add(btnLockSamples);
+
+// Tính năng Ẩn/Hiện Vùng Mẫu trên Map
+var chkShowSamples = ui.Checkbox('Отображать полигоны выборки на карте', true);
+chkShowSamples.onChange(function(val) {
+  var layers = drawingTools.layers();
+  for (var i = 0; i < layers.length(); i++) {
+    layers.get(i).setShown(val);
+  }
+});
+pnlClassManager.add(chkShowSamples);
+mod5.add(pnlClassManager);
+
+// ==========================================
+// 5.2. ОЦЕНКА ИНДЕКСА JM (JEFFRIES-MATUSITA)
+// ==========================================
+var pnlJM = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#fef9e7', margin: '5px 0'}});
+pnlJM.add(ui.Label('B. Вычисление разделимости (JM Distance)', {fontWeight: 'bold', fontSize: '12px', color: '#d35400'}));
+
+var pnlLayerSelect = ui.Panel({style: {border: '1px solid #ccc', padding: '5px', backgroundColor: '#fff'}});
+var layerScrollPanel = ui.Panel({style: {height: '150px'}});
+var layerCbList = [];
+
+var btnRefreshLayers = ui.Button({
+  label: '🔄 Обновить и загрузить слои', style: {color: 'black', backgroundColor: '#ecf0f1', stretch: 'horizontal'},
+  onClick: function() {
+    layerScrollPanel.clear(); layerCbList = [];
+    var layers = Map.layers();
+    var count = 0;
+    var addedLayers = []; // <--- BỘ LỌC CHỐNG TRÙNG LAYER
+
+    for (var i = 0; i < layers.length(); i++) {
+      var lyr = layers.get(i);
+      var lyrName = lyr.getName();
+      var eeObj = lyr.getEeObject();
+      
+      if (eeObj && typeof eeObj.bandNames === 'function') {
+        // NẾU TÊN LAYER NÀY ĐÃ BỊ LẶP TRÊN MAP -> BỎ QUA NGAY
+        if (addedLayers.indexOf(lyrName) > -1) continue; 
+        addedLayers.push(lyrName);
+        
+        count++;
+        var cb = ui.Checkbox({label: lyrName + ' (Чтение каналов...)', value: false});
+        cb.eeImage = eeObj; cb.baseName = lyrName;
+        layerCbList.push(cb); layerScrollPanel.add(cb);
+        
+        (function(checkbox, img, name) {
+          img.bandNames().size().evaluate(function(sz) { checkbox.setLabel(name + ' [' + sz + ' каналов]'); });
+        })(cb, eeObj, lyrName);
+      }
+    }
+    if(count===0) layerScrollPanel.add(ui.Label('Нет слоев изображений!', {color: 'red'}));
+  }
+});
+pnlLayerSelect.add(btnRefreshLayers).add(layerScrollPanel);
+pnlJM.add(pnlLayerSelect);
+
+var selCompareMode = ui.Select({items: ['Попарно (Сравнение всех пар)', 'Один против всех (1 класс против остальных)'], value: 'Попарно (Сравнение всех пар)', style: {width: '200px'}});
+var selTargetClass = ui.Select({placeholder: 'Целевой класс...', style: {shown: false, width: '100px'}});
+
+selCompareMode.onChange(function(val) { selTargetClass.style().set('shown', val.indexOf('Один против всех') > -1); });
+pnlJM.add(ui.Panel([ui.Label('Режим:'), selCompareMode, selTargetClass], ui.Panel.Layout.Flow('horizontal')));
+
+// LOG CONSOLE TÍCH LŨY CỦA JM
+var pnlJMLog = ui.Panel({style: {height: '250px', border: '1px solid #333', padding: '5px', backgroundColor: '#1e272e', margin: '10px 0'}});
+
+// THÊM: Tùy chọn xuất toàn bộ báo cáo JM ra Drive
+var chkExportJM = ui.Checkbox({
+  label: 'Экспорт подробного отчета JM (CSV) на Drive', 
+  value: true, 
+  style: {color: '#8e44ad', fontWeight: 'bold'}
+});
+pnlJM.add(chkExportJM);
+
+var btnAnalyzeJM = ui.Button({
+  label: '🧪 НАЧАТЬ ВЫЧИСЛЕНИЕ JM DISTANCE', disabled: true,
+  style: {color: 'black', backgroundColor: '#8e44ad', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    if (!global_SampleData) return alert('Сначала зафиксируйте выборку!');
+    
+    var selectedImgs = [];
+    layerCbList.forEach(function(cb) {
+      if(cb.getValue()) {
+        var cleanName = cb.baseName.replace(/[^a-zA-Z0-9_]/g, ''); 
+        var img = cb.eeImage;
+        var renamedImg = img.rename(img.bandNames().map(function(b) { return ee.String(cleanName).cat('__').cat(b); }));
+        selectedImgs.push(renamedImg);
+      }
+    });
+    
+    if (selectedImgs.length === 0) return alert('Выберите хотя бы 1 слой!');
+    var waitLabel = ui.Label('⏳ Обработка пространственных вычислений...', {color: '#f1c40f', backgroundColor: '#1e272e', fontFamily: 'monospace'});
+    pnlJMLog.insert(0, waitLabel);
+    
+    var masterImg = selectedImgs[0];
+    for(var i=1; i<selectedImgs.length; i++) { masterImg = masterImg.addBands(selectedImgs[i]); }
+    
+    var reducers = ee.Reducer.mean().combine(ee.Reducer.stdDev(), '', true).combine(ee.Reducer.count(), '', true);
+    var statsDict = masterImg.reduceRegions({collection: global_SampleData, reducer: reducers, scale: 10, tileScale: 8});
+
+    masterImg.bandNames().evaluate(function(bNames, err) {
+      if(err) { waitLabel.setValue('❌ Ошибка: ' + err); return; }
+      var cleanBNames = [];
+      bNames.forEach(function(b) {
+        if (b.indexOf('Valid_Pixel_Count') === -1 && b.indexOf('constant') === -1) {
+          cleanBNames.push(b);
+        }
+      });
+      bNames = cleanBNames; // Ghi đè danh sách band chuẩn
+      
+      statsDict.evaluate(function(statsResult) {
+        if (!statsResult || !statsResult.features) { waitLabel.setValue('❌ Ошибка извлечения.'); return; }
+        
+        var classStats = {}; var pixelCounts = {};
+        var totalValidPixels = 0; // Đếm tổng số pixel lấy được
+        statsResult.features.forEach(function(f) {
+          var p = f.properties; var cName = p.class_name;
+          if (!classStats[cName]) { classStats[cName] = {}; pixelCounts[cName] = 0; }
+  
+          var pxCount = p[bNames[0] + '_count'] || 0;
+          if (pxCount > 0) {
+             pixelCounts[cName] += pxCount;
+             totalValidPixels += pxCount; // Cộng dồn pixel hợp lệ
+          }
+          
+          bNames.forEach(function(b) {
+            if (!classStats[cName][b]) classStats[cName][b] = { mSum: 0, vSum: 0, wCount: 0 };
+            if (p[b + '_mean'] != null && pxCount > 0) {
+              classStats[cName][b].mSum += p[b + '_mean'] * pxCount;
+              classStats[cName][b].vSum += (p[b + '_stdDev'] * p[b + '_stdDev']) * pxCount;
+              classStats[cName][b].wCount += pxCount;
+            }
+          });
+        });
+
+        // BẪY LỖI: NẾU KHÔNG CÓ PIXEL NÀO ĐƯỢC RÚT RA -> CẢNH BÁO NGAY
+        if (totalValidPixels === 0) {
+          var errMsg = "❌ ПРОСТРАНСТВЕННАЯ ОШИБКА: НЕ НАЙДЕНО ПИКСЕЛЕЙ ДЛЯ ВЫЧИСЛЕНИЙ!\n\n" +
+                       "🔍 Причина: Ваши области выборки находятся вне текущего изображения (Черная зона/No Data).\n\n" +
+                       "🛠️ Решение (Выполните по порядку):\n" +
+                       "  1. Прокрутите вверх к Модулю 3, нажмите кнопку [⚙️ НАЧАТЬ ВЫЧИСЛЕНИЯ], чтобы загрузить изображение, охватывающее выборку.\n" +
+                       "  2. Вернитесь сюда, нажмите [🔄 Обновить слои] для загрузки нового изображения.\n" +
+                       "  3. Снова нажмите Вычислить JM.";
+          lblResultText.setValue(errMsg);
+          pnlJMLog.remove(waitLabel);
+          return;
+        }
+        
+        var finalStats = {};
+        Object.keys(classStats).forEach(function(c) {
+          finalStats[c] = {};
+          bNames.forEach(function(b) {
+            var w = classStats[c][b].wCount;
+            if (w > 0) finalStats[c][b] = { mean: classStats[c][b].mSum / w, std: Math.sqrt(classStats[c][b].vSum / w) };
+          });
+        });
+
+        function calcJM(m1, s1, m2, s2) {
+          var v1 = s1*s1 + 1e-7;
+          var v2 = s2*s2 + 1e-7;
+          var bhatta = 0.125 * Math.pow(m1-m2, 2) * (2/(v1+v2)) + 0.5 * Math.log((v1+v2)/(2*Math.sqrt(v1*v2)));
+          return 2 * (1 - Math.exp(-bhatta));
+        }
+        
+        var mode = selCompareMode.getValue();
+        var cNames = Object.keys(finalStats);
+        var timeStr = new Date().toLocaleTimeString('vi-VN', {hour12:false});
+        var outText = "=== ОТЧЕТ JM [" + timeStr + "] ===\n";
+        global_BestJMBands = []; // Reset bộ nhớ
+        
+        var jmExportFeatures = []; // MẢNG LƯU TRỮ TOÀN BỘ KẾT QUẢ ĐỂ XUẤT DRIVE
+        
+        // HÀM NHẬN DIỆN & ƯU TIÊN ĐỘ PHÂN GIẢI (1 LÀ CAO NHẤT)
+        function getResPriority(name) {
+          var n = name.toUpperCase();
+          if (n.match(/B2|B3|B4|B8(?!A)|VV|VH|NDVI|SAVI|GNDVI|EVI|RED|GREEN|BLUE|NIR/)) return 1;
+          if (n.match(/B5|B6|B7|B8A|B11|B12|SWIR|MNDWI|NDMI|NBR|NDBI/)) return 2;
+          if (n.match(/B1|B9|B10|AEROSOL/)) return 3;
+          return 2; 
+        }
+        
+        if (mode.indexOf('Попарно') > -1) {
+          for (var i = 0; i < cNames.length; i++) {
+            for (var j = i + 1; j < cNames.length; j++) {
+              var c1 = cNames[i], c2 = cNames[j]; var results = [];
+              bNames.forEach(function(b) {
+                if(finalStats[c1][b] && finalStats[c2][b]) {
+                  results.push({band: b, jm: calcJM(finalStats[c1][b].mean, finalStats[c1][b].std, finalStats[c2][b].mean, finalStats[c2][b].std)});
+                }
+              });
+              results.sort(function(a, b) { return b.jm - a.jm; }); 
+              
+              outText += "🏆 [" + c1 + "] против [" + c2 + "]\n";
+              
+              // THÊM: LƯU TOÀN BỘ KẾT QUẢ VÀO MẢNG EXPORT
+              results.forEach(function(r, index) {
+                jmExportFeatures.push(ee.Feature(null, {
+                  'Method': 'Pairwise',
+                  'Class_1': c1,
+                  'Class_2': c2,
+                  'Band_Name': r.band,
+                  'JM_Distance': r.jm,
+                  'Resolution_Priority': getResPriority(r.band),
+                  'Rank_In_Pair': index + 1
+                }));
+              });
+              
+              for(var k=0; k<Math.min(5, results.length); k++) {
+                outText += "  " + results[k].band + " => JM: " + results[k].jm.toFixed(3) + " (Pri: " + getResPriority(results[k].band) + ")\n";
+              }
+              
+              // LỌC THÔNG MINH
+              if (results.length > 0) {
+                var bestJm = results[0].jm;
+                var threshold = (bestJm >= 1.995) ? 1.995 : (bestJm - 0.001);
+                
+                var qualifiedBands = results.filter(function(r) { return r.jm >= threshold; });
+                qualifiedBands.sort(function(a, b) {
+                  var pA = getResPriority(a.band);
+                  var pB = getResPriority(b.band);
+                  if (pA !== pB) return pA - pB; 
+                  return b.jm - a.jm; 
+                });
+                
+                var alreadyHasGoodBand = false;
+                for (var k = 0; k < qualifiedBands.length; k++) {
+                  if (global_BestJMBands.indexOf(qualifiedBands[k].band) > -1) {
+                    alreadyHasGoodBand = true; break; 
+                  }
+                }
+                
+                if (!alreadyHasGoodBand && qualifiedBands.length > 0) {
+                  global_BestJMBands.push(qualifiedBands[0].band);
+                }
+              }
+            }
+          }
+        } else {
+          // CHẾ ĐỘ ONE-VS-ALL
+          var tClass = selTargetClass.getValue();
+          if(!tClass || !finalStats[tClass]) return lblResultText.setValue('❌ Недопустимый целевой класс!');
+          
+          outText += "🏆 ЦЕЛЬ: [" + tClass + "] против ОСТАЛЬНЫХ\n";
+          var resultsOneAll = [];
+          
+          bNames.forEach(function(b) {
+            var rMSum = 0, rVSum = 0, rCnt = 0;
+            cNames.forEach(function(c) {
+              if (c !== tClass && finalStats[c][b]) {
+                var cnt = pixelCounts[c];
+                rMSum += finalStats[c][b].mean * cnt;
+                rVSum += finalStats[c][b].std * finalStats[c][b].std * cnt;
+                rCnt += cnt;
+              }
+            });
+            if (rCnt > 0 && finalStats[tClass][b]) {
+              resultsOneAll.push({band: b, jm: calcJM(finalStats[tClass][b].mean, finalStats[tClass][b].std, rMSum/rCnt, Math.sqrt(rVSum/rCnt))});
+            }
+          });
+          
+          resultsOneAll.sort(function(a, b) { return b.jm - a.jm; }); 
+          
+          resultsOneAll.forEach(function(r, index) {
+            jmExportFeatures.push(ee.Feature(null, {
+              'Method': 'One-vs-All',
+              'Class_1': tClass,
+              'Class_2': 'ALL_OTHERS',
+              'Band_Name': r.band,
+              'JM_Distance': r.jm,
+              'Resolution_Priority': getResPriority(r.band),
+              'Rank_In_Pair': index + 1
+            }));
+          });
+          
+          for(var k=0; k<Math.min(10, resultsOneAll.length); k++) {
+            outText += "  " + resultsOneAll[k].band + " => JM: " + resultsOneAll[k].jm.toFixed(3) + " (Pri: " + getResPriority(resultsOneAll[k].band) + ")\n";
+          }
+          
+          if (resultsOneAll.length > 0) {
+            var bestJmOA = resultsOneAll[0].jm;
+            var threshOA = (bestJmOA >= 1.99) ? 1.99 : (bestJmOA - 0.005);
+            var qualifiedOA = resultsOneAll.filter(function(r) { return r.jm >= threshOA; });
+            
+            qualifiedOA.sort(function(a, b) {
+              var pA = getResPriority(a.band);
+              var pB = getResPriority(b.band);
+              if (pA !== pB) return pA - pB;
+              return b.jm - a.jm;
+            });
+            
+            var hasGoodOA = false;
+            for (var k = 0; k < qualifiedOA.length; k++) {
+              if (global_BestJMBands.indexOf(qualifiedOA[k].band) > -1) {
+                hasGoodOA = true; break;
+              }
+            }
+            if (!hasGoodOA && qualifiedOA.length > 0) {
+              global_BestJMBands.push(qualifiedOA[0].band);
+            }
+          }
+        }
+
+        // XUẤT CSV LÊN DRIVE
+        if (chkExportJM.getValue()) {
+          var taskName = 'JM_Full_Report_' + new Date().getTime();
+          Export.table.toDrive({
+            collection: ee.FeatureCollection(jmExportFeatures),
+            description: taskName,
+            folder: 'GEE_Reports',
+            fileFormat: 'CSV'
+          });
+          addLog('🚀 Отправлена задача экспорта отчета JM (CSV) на Drive: ' + taskName);
+        }
+
+        var newLog = ui.Label(outText, {whiteSpace: 'pre', color: '#2ecc71', backgroundColor: '#1e272e', fontFamily: 'monospace', fontSize: '11px', margin: '0 0 10px 0', border: '1px dashed #555'});
+        pnlJMLog.remove(waitLabel);
+        pnlJMLog.insert(0, newLog);
+      });
+    });
+  }
+});
+pnlJM.add(btnAnalyzeJM);
+pnlJM.add(pnlJMLog);
+mod5.add(pnlJM);
+
+// ==========================================
+// 5.3. ПОЛЬЗОВАТЕЛЬСКОЕ ОБЪЕДИНЕНИЕ ДАННЫХ (CUSTOM BAND MERGING)
+// ==========================================
+var pnlMerge = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#f5eef8', margin: '5px 0'}});
+pnlMerge.add(ui.Label('C. Создание сводных данных и экспорт', {fontWeight: 'bold', fontSize: '12px', color: '#8e44ad'}));
+
+var mergeScroll = ui.Panel({style: {height: '150px', border: '1px solid #ccc', backgroundColor: '#fff'}});
+var mergeCbList = [];
+
+var btnRefreshMerge = ui.Button({
+  label: '🔄 Загрузить все каналы с карты и АВТОВЫБОР ТОП JM', 
+  style: {color: 'black', backgroundColor: '#d35400', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    mergeScroll.clear(); mergeCbList = [];
+    var layers = Map.layers();
+    var addedExportNames = []; // <--- BỘ LỌC CHỐNG TRÙNG BAND
+
+    for(var i=0; i<layers.length(); i++) {
+      var lyr = layers.get(i);
+      var eeObj = lyr.getEeObject();
+      if(eeObj && typeof eeObj.bandNames === 'function') {
+        (function(img, lName) {
+          img.bandNames().evaluate(function(bns) {
+            if(bns) {
+              bns.forEach(function(b) {
+                var cleanName = lName.replace(/[^a-zA-Z0-9_]/g, ''); 
+                var matchName = cleanName + '__' + b; 
+                var exportName = cleanName + '_' + b;
+                
+                // Lọc bỏ hiển thị các band 60m rác
+                if (b.match(/(B01|B09|B10|QA|MSK)/i)) return;
+                
+                // CHỐT CHẶN TRÙNG LẶP: Nếu band này đã được đưa vào danh sách rồi thì loại bỏ!
+                if (addedExportNames.indexOf(exportName) > -1) return;
+                addedExportNames.push(exportName); 
+                
+                var isTopBand = (typeof global_BestJMBands !== 'undefined' && global_BestJMBands.indexOf(matchName) > -1);
+                var cb = ui.Checkbox({
+                  label: lName + ' ➔ ' + b + (isTopBand ? ' (🔥 Топ JM)' : ''), 
+                  value: isTopBand 
+                });
+                if (isTopBand) {
+                  cb.style().set({fontWeight: 'bold', color: '#c0392b'});
+                }
+                
+                cb.eeImage = img.select([b]);
+                cb.bandName = exportName;
+                mergeCbList.push(cb); mergeScroll.add(cb);
+              });
+            }
+          });
+        })(eeObj, lyr.getName());
+      }
+    }
+    
+    if (typeof global_BestJMBands !== 'undefined' && global_BestJMBands.length > 0) {
+       addLog('✨ Каналы загружены и автоматически выбраны (без дубликатов).');
+    }
+  }
+});
+
+var chkAutoNorm = ui.Checkbox('Авто-нормализация [0-1] (Только для каналов < -1 или > 1)', true, {color: '#d35400', fontWeight: 'bold'});
+pnlMerge.add(chkAutoNorm);
+
+var chkMergeDrive = ui.Checkbox('Экспорт результатов на Drive', false);
+var chkMergeAsset = ui.Checkbox('Экспорт результатов в Asset', false);
+
+var btnMerge = ui.Button({
+  label: '✨ СОЗДАТЬ И ЭКСПОРТИРОВАТЬ СВОДНЫЙ СЛОЙ',
+  style: {color: 'black', backgroundColor: '#27ae60', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var finalImg = ee.Image();
+    var count = 0;
+    
+    addLog('🚀 Начало объединения и нормализации перцентилей 2-98% для удаления шума...');
+    
+    mergeCbList.forEach(function(cb) {
+      if(cb.getValue()) {
+        var img = cb.eeImage;
+        var bStr = ee.String(img.bandNames().get(0));
+        var workGeom = getWorkingGeom(); // <--- Dùng hàm động
+        
+        if (chkAutoNorm.getValue()) {
+          var stats = img.reduceRegion({
+            reducer: ee.Reducer.percentile([2, 98]),
+            geometry: workGeom, 
+            scale: 30,
+            maxPixels: 1e13,
+            bestEffort: true
+          });
+          var p2 = ee.Number(stats.get(bStr.cat('_p2')));
+          var p98 = ee.Number(stats.get(bStr.cat('_p98')));
+          
+          // 2. Thực hiện chuẩn hóa: (Giá trị - P2) / (P98 - P2)
+          var normalized = img.subtract(p2).divide(p98.subtract(p2).add(1e-7));
+          // 3. Cắt (Clamp) các giá trị ngoài khoảng [0, 1] 
+          img = normalized.clamp(0, 1);
+        }
+        
+        finalImg = count === 0 ? img.rename(cb.bandName) : finalImg.addBands(img.rename(cb.bandName));
+        count++;
+      }
+    });
+    if(count === 0) return alert('Пожалуйста, выберите хотя бы один канал для объединения!');
+    
+    var timeStr = new Date().toLocaleTimeString('vi-VN', {hour12:false}).replace(/:/g,'');
+    var mergeName = 'Merged_P2-98_' + count + 'B_ ' + timeStr;
+    var workGeomFinal = getWorkingGeom(); // <--- Dùng hàm động
+
+    Map.addLayer(finalImg.clip(workGeomFinal), {}, mergeName, true);
+    addLog('✔️ Создан сводный нормализованный (Percentile) слой: ' + mergeName);
+    
+    // Logic Export
+    if (chkMergeDrive.getValue()) {
+      Export.image.toDrive({ image: finalImg.clip(workGeomFinal), description: mergeName + '_Drive', folder: 'GEE_VienTham', scale: 10, region: workGeomFinal, maxPixels: 1e13 });
+      addLog('📤 Отправлена задача экспорта на Drive: ' + mergeName);
+    }
+    
+    if (chkMergeAsset.getValue()) {
+      Export.image.toAsset({ image: finalImg.clip(workGeomFinal), description: mergeName + '_Asset', assetId: mergeName, scale: 10, region: workGeomFinal, maxPixels: 1e13 });
+      addLog('📤 Отправлена задача экспорта в Asset: ' + mergeName);
+    }
+  }
+});
+
+pnlMerge.add(btnRefreshMerge).add(mergeScroll);
+pnlMerge.add(ui.Panel([chkMergeDrive, chkMergeAsset], ui.Panel.Layout.Flow('horizontal')));
+pnlMerge.add(btnMerge);
+mod5.add(pnlMerge);
+
+var btnExportSamples = ui.Button({
+  label: '📤 Экспорт FeatureCollection (Выборки) в Asset', 
+  style: {color: 'black', backgroundColor: '#ecf0f1', stretch: 'horizontal'},
+  onClick: function() {
+    if (!global_SampleData) return alert('Сначала зафиксируйте выборку!');
+    var expName = 'Training_Samples_' + new Date().getTime();
+    Export.table.toAsset({ collection: global_SampleData, description: expName, assetId: expName });
+    addLog('🚀 Отправлена задача экспорта выборки в Asset. Имя: ' + expName);
+  }
+});
+mod5.add(btnExportSamples);
+
+mainPanel.add(mod5);
+// =====================================================================
+// MODULE 6: КОНТРОЛИРУЕМАЯ КЛАССИФИКАЦИЯ И ИЗВЛЕЧЕНИЕ ОБЪЕКТОВ (CLASSIFICATION)
+// =====================================================================
+var mod6 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#eaf2f8'}});
+mod6.add(ui.Label('6. КЛАССИФИКАЦИЯ И ИЗВЛЕЧЕНИЕ ОБЪЕКТОВ', {fontWeight: 'bold', color: '#2980b9'}));
+
+// ==========================================
+// 6.0 ЗАГРУЗКА ВХОДНОГО СЛОЯ И КАНАЛОВ
+// ==========================================
+var pnlMLInput = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#fff', margin: '5px 0'}});
+var selMLLayer = ui.Select({placeholder: 'Выберите слой изображения в качестве входных данных...', style: {stretch: 'horizontal'}});
+
+var bandScrollML = ui.Panel({style: {height: '150px', border: '1px solid #ccc', margin: '5px 0'}});
+var bandCbListML = [];
+
+var btnRefreshML = ui.Button({
+  label: '🔄 Загрузить список слоев',
+  style: {color: 'black', backgroundColor: '#ecf0f1'},
+  onClick: function() {
+    var layers = Map.layers(); var names = [];
+    for (var i = 0; i < layers.length(); i++) {
+      var lyr = layers.get(i);
+      if (lyr.getName().indexOf('KQ_') > -1 || lyr.getName().indexOf('Merged') > -1 || lyr.getName().indexOf('PCA') > -1) {
+        names.push(lyr.getName());
+      }
+    }
+    selMLLayer.items().reset(names);
+    if(names.length > 0) selMLLayer.setValue(names[names.length - 1]);
+  }
+});
+
+selMLLayer.onChange(function(lyrName) {
+  bandScrollML.clear(); bandCbListML = [];
+  var layers = Map.layers();
+  for (var i = 0; i < layers.length(); i++) {
+    if (layers.get(i).getName() === lyrName) {
+      layers.get(i).getEeObject().bandNames().evaluate(function(bns) {
+        bns.forEach(function(b) {
+          var cb = ui.Checkbox({label: b, value: true});
+          bandCbListML.push(cb); bandScrollML.add(cb);
+        });
+      });
+      break;
+    }
+  }
+});
+
+pnlMLInput.add(ui.Panel([btnRefreshML, selMLLayer], ui.Panel.Layout.Flow('horizontal')));
+pnlMLInput.add(ui.Label('Выберите каналы для использования в качестве признаков (Features):', {fontSize: '11px', fontWeight: 'bold'}));
+pnlMLInput.add(bandScrollML);
+mod6.add(pnlMLInput);
+
+// ==========================================
+// 6A. МАШИННОЕ ОБУЧЕНИЕ (MACHINE LEARNING)
+// ==========================================
+var pnl6A = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#f4f6f6'}});
+pnl6A.add(ui.Label('6A. Машинное обучение (Machine Learning)', {fontWeight: 'bold', fontSize: '12px', color: '#16a085'}));
+
+// SỬA LỖI TẠI ĐÂY: Đổi tên biến thành selClassifier6A để không bị Module 8 đè lên
+var selClassifier6A = ui.Select({
+  items: ['Random Forest', 'CART (Decision Tree)', 'SVM', 'KNN', 'Naive Bayes', 'Minimum Distance'], 
+  value: 'Random Forest',
+  style: {stretch: 'horizontal'}
+});
+
+var chkMLExport = ui.Checkbox('Экспорт результатов классификации на Drive', false);
+
+var btnRunML = ui.Button({
+  label: '🤖 ЗАПУСТИТЬ КЛАССИФИКАЦИЮ КАРТЫ',
+  style: {color: 'black', backgroundColor: '#27ae60', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var lyrName = selMLLayer.getValue();
+    if (!lyrName) return alert('Пожалуйста, выберите входной слой!');
+    if (!global_SampleData) return alert('Данные обучения не зафиксированы (Модуль 5)!');
+    
+    var selectedBands = [];
+    bandCbListML.forEach(function(cb) { if(cb.getValue()) selectedBands.push(cb.getLabel()); });
+    if(selectedBands.length === 0) return alert('Пожалуйста, выберите хотя бы 1 канал!');
+
+    var inputImg = null;
+    var layers = Map.layers();
+    for (var i = 0; i < layers.length(); i++) {
+      if (layers.get(i).getName() === lyrName) { inputImg = layers.get(i).getEeObject().select(selectedBands); break; }
+    }
+    
+    // Gọi đúng tên biến 6A
+    var cType = selClassifier6A.getValue();
+    addLog('--- ЗАПУСК МОДЕЛИ: ' + cType.toUpperCase() + ' ---');
+    
+    // 1. Trích xuất dữ liệu huấn luyện (Đã bọc thép tránh lỗi điểm rỗng)
+    var training = inputImg.sampleRegions({
+      collection: global_SampleData, 
+      properties: ['class_id'], 
+      scale: 10, 
+      tileScale: 16
+    }).filter(ee.Filter.notNull(selectedBands)); // Đảm bảo điểm huấn luyện không rơi vào vùng đen
+
+    // 2. Khởi tạo Classifier tương ứng với lựa chọn
+    var classifier;
+    if (cType === 'Random Forest') classifier = ee.Classifier.smileRandomForest(100);
+    else if (cType === 'CART (Decision Tree)') classifier = ee.Classifier.smileCart();
+    else if (cType === 'SVM') classifier = ee.Classifier.libsvm();
+    else if (cType === 'KNN') classifier = ee.Classifier.smileKNN(5);
+    else if (cType === 'Naive Bayes') classifier = ee.Classifier.smileNaiveBayes();
+    else if (cType === 'Minimum Distance') classifier = ee.Classifier.minimumDistance('euclidean');
+
+    // 3. Huấn luyện và phân loại nhãn
+    var trained = classifier.train({features: training, classProperty: 'class_id', inputProperties: selectedBands});
+    var classified = inputImg.classify(trained).rename('classification');
+    
+    var finalResult = classified;
+    var hasConfidence = false;
+
+    // 4. Chỉ tính Độ tin cậy (Confidence) nếu thuật toán là Random Forest
+    if (cType === 'Random Forest') {
+      try {
+        var probClassifier = ee.Classifier.smileRandomForest(100)
+          .setOutputMode('MULTIPROBABILITY')
+          .train({features: training, classProperty: 'class_id', inputProperties: selectedBands});
+        var probArrayImg = inputImg.classify(probClassifier);
+        var confidence = probArrayImg.arrayReduce(ee.Reducer.max(), [0])
+                                     .arrayProject([0])
+                                     .arrayFlatten([['confidence']]);
+        finalResult = classified.addBands(confidence);
+        hasConfidence = true;
+      } catch (e) {
+        addLog('⚠️ Не удалось вычислить достоверность. Выводится только результат классификации.');
+      }
+    }
+
+    // 5. Đồng bộ màu sắc tự động từ bảng mẫu và Hiển thị
+    global_SampleData.sort('class_id').reduceColumns(ee.Reducer.toList().repeat(2), ['class_id', 'color'])
+      .evaluate(function(res) {
+        var ids = res.list[0]; var colors = res.list[1];
+        var classPalette = []; var lastId = -1; var minId = 999; var maxId = -1;
+
+        for (var i = 0; i < ids.length; i++) {
+          if (ids[i] !== lastId) {
+            classPalette.push(colors[i]);
+            if (ids[i] < minId) minId = ids[i];
+            if (ids[i] > maxId) maxId = ids[i];
+            lastId = ids[i];
+          }
+        }
+
+        var mlName = 'Classified_' + cType.split(' ')[0] + '_' + new Date().getTime();
+        var workGeom = typeof getWorkingGeom === 'function' ? getWorkingGeom() : global_ROI.geometry(); 
+        
+        // Luôn hiển thị layer phân loại trùm cả Xã lẫn Mẫu
+        Map.addLayer(finalResult.select('classification').clip(workGeom), {min: minId, max: maxId, palette: classPalette}, mlName + '_Class', true);
+        if (hasConfidence) {
+          Map.addLayer(finalResult.select('confidence').clip(workGeom), {min: 0.4, max: 1.0, palette: ['red', 'yellow', 'green']}, mlName + '_Confidence', false);
+          addLog('✔️ Включение слоя достоверности (Confidence)...');
+        } else {
+          addLog('✔️ Классификация завершена.');
+        }
+        
+        if(chkMLExport.getValue()) {
+          Export.image.toDrive({
+            image: finalResult.clip(workGeom), 
+            description: mlName, 
+            folder: 'GEE_Classification', 
+            scale: 10, 
+            region: workGeom,
+            maxPixels: 1e13
+          });
+          addLog('🚀 Отправлена задача экспорта результатов классификации на Drive!');
+        }
+      });
+  }
+});
+
+pnl6A.add(selClassifier6A).add(chkMLExport).add(btnRunML);
+mod6.add(pnl6A);
+// ==========================================
+// 6B. ИЗВЛЕЧЕНИЕ ПО РАССТОЯНИЮ (EUCLIDEAN & COSINE)
+// ==========================================
+var pnl6B = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#fdf2e9', margin: '5px 0'}});
+pnl6B.add(ui.Label('6B. Извлечение специфических объектов (Similarity)', {fontWeight: 'bold', fontSize: '12px', color: '#d35400'}));
+pnl6B.add(ui.Label('На основе среднего спектрального вектора класса, поиск пикселей с наибольшим сходством.', {fontSize: '11px', color: 'gray'}));
+
+var selSimClass = ui.Select({placeholder: 'Загрузка целевого класса...'});
+var btnRefreshSim = ui.Button('🔄 Загрузить слой выборки', function() {
+  if(!global_SampleData) return alert('Выборка не зафиксирована!');
+  global_SampleData.aggregate_array('class_name').distinct().evaluate(function(cNames) {
+    if(cNames) { selSimClass.items().reset(cNames); selSimClass.setValue(cNames[0]); }
+  });
+});
+
+pnl6B.add(ui.Panel([btnRefreshSim, selSimClass], ui.Panel.Layout.Flow('horizontal')));
+
+var txtEuc = ui.Textbox({value: '0.5', style: {width: '40px'}});
+var txtCos = ui.Textbox({value: '0.75', style: {width: '40px'}});
+
+pnl6B.add(ui.Label('💡 Рекомендуемые пороги (зависит от того, нормализованы ли данные 0-1):', {fontSize: '11px', fontWeight: 'bold'}));
+pnl6B.add(ui.Label(' - Euclidean: Чем ближе к 0, тем больше сходство (Хороший порог: 0.05 - 0.2)', {fontSize: '10px'}));
+pnl6B.add(ui.Label(' - Cosine Similarity: Чем ближе к 1, тем больше сходство (Хороший порог: 0.90 - 0.99)', {fontSize: '10px'}));
+pnl6B.add(ui.Panel([ui.Label('Фильтр Euclidean <'), txtEuc, ui.Label('| Фильтр Cosine >'), txtCos], ui.Panel.Layout.Flow('horizontal')));
+
+var chkSimExport = ui.Checkbox('Экспорт карты извлечения на Drive', false);
+pnl6B.add(chkSimExport);
+
+var btnRunSim = ui.Button({
+  label: '🎯 ИЗВЛЕЧЕНИЕ ЧЕРЕЗ COSINE И EUCLIDEAN',
+  style: {color: 'black', backgroundColor: '#d35400', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var lyrName = selMLLayer.getValue();
+    var tClass = selSimClass.getValue();
+    if (!lyrName || !tClass) return alert('Проверьте входные данные и целевой класс!');
+    
+    var selectedBands = [];
+    bandCbListML.forEach(function(cb) { if(cb.getValue()) selectedBands.push(cb.getLabel()); });
+    
+    var inputImg = null;
+    var layers = Map.layers();
+    for (var i = 0; i < layers.length(); i++) {
+      if (layers.get(i).getName() === lyrName) { inputImg = layers.get(i).getEeObject().select(selectedBands); break; }
+    }
+    
+    addLog('--- ВЫПОЛНЯЕТСЯ ИЗВЛЕЧЕНИЕ (' + tClass + ') ---');
+    var tSamples = global_SampleData.filter(ee.Filter.eq('class_name', tClass));
+    
+    // 1. Tính Vector Phổ trung bình của Lớp mục tiêu
+    var meanDict = inputImg.reduceRegion({reducer: ee.Reducer.mean(), geometry: tSamples, scale: 10, maxPixels: 1e13});
+    meanDict.evaluate(function(refVals, err) {
+      if(err || !refVals) return addLog('❌ Ошибка вычисления спектрального вектора!');
+      
+      var refValuesList = selectedBands.map(function(b) { return refVals[b]; });
+      var refImg = ee.Image.constant(refValuesList).rename(selectedBands);
+      
+      // 2. TÍNH EUCLIDEAN DISTANCE (Khoảng cách không gian đa chiều)
+      var eucDist = inputImg.subtract(refImg).pow(2).reduce(ee.Reducer.sum()).sqrt().rename('Euclidean');
+      
+      // 3. TÍNH COSINE SIMILARITY (Góc giữa 2 Vector)
+      var dotProd = inputImg.multiply(refImg).reduce(ee.Reducer.sum());
+      var magInput = inputImg.pow(2).reduce(ee.Reducer.sum()).sqrt();
+      var magRef = refImg.pow(2).reduce(ee.Reducer.sum()).sqrt();
+      var cosSim = dotProd.divide(magInput.multiply(magRef).add(1e-7)).rename('Cosine');
+      
+      // 4. LỌC THEO NGƯỠNG NGƯỜI DÙNG NHẬP
+      var threshEuc = parseFloat(txtEuc.getValue());
+      var threshCos = parseFloat(txtCos.getValue());
+      
+      var maskEuc = eucDist.lte(threshEuc);
+      var maskCos = cosSim.gte(threshCos);
+      var finalMask = maskEuc.and(maskCos);
+
+      // Ảnh kết quả chỉ giữ lại vùng thỏa mãn cả 2 điều kiện
+      var extractedObj = ee.Image(1).updateMask(finalMask).rename('Target_Class');
+
+      var timeStr = new Date().getTime();
+      Map.addLayer(eucDist.clip(global_ROI), {min: 0, max: 0.5, palette: ['green', 'yellow', 'red']}, 'Euclidean_Dist_' + tClass, false);
+      Map.addLayer(cosSim.clip(global_ROI), {min: 0.8, max: 1.0, palette: ['red', 'yellow', 'green']}, 'Cosine_Sim_' + tClass, false);
+      Map.addLayer(extractedObj.clip(global_ROI), {palette: ['#ff00ff']}, 'Extracted_' + tClass + '_' + timeStr, true);
+      
+      addLog('✔️ Извлечение класса завершено: ' + tClass);
+
+      if(chkSimExport.getValue()) {
+        Export.image.toDrive({image: extractedObj.clip(global_ROI), description: 'Extract_' + tClass + '_' + timeStr, folder: 'GEE_Extraction', scale: 10, region: global_ROI.geometry(), maxPixels: 1e13});
+      }
+    });
+  }
+});
+pnl6B.add(btnRunSim);
+mod6.add(pnl6B);
+
+// =====================================================================
+// MODULE 6C: СТАТИСТИКА ПЛОЩАДИ ПОКРЫТИЯ (AREA STATISTICS)
+// =====================================================================
+var pnl6C = ui.Panel({style: {border: '1px solid #dcdde1', padding: '8px', margin: '5px 0', backgroundColor: '#f4f6f6'}});
+pnl6C.add(ui.Label('6C. Статистика площади покрытия', {fontWeight: 'bold', fontSize: '12px', color: '#2980b9'}));
+
+var lblAreaDesc = ui.Label('Выберите слои классификации для расчета площади (м², га, км²).', {fontSize: '11px', color: 'gray'});
+pnl6C.add(lblAreaDesc);
+
+// Khối chọn Layer kết quả
+var pnlAreaLayers = ui.Panel({style: {border: '1px solid #ccc', padding: '5px', backgroundColor: '#fff'}});
+var areaScroll = ui.Panel({style: {height: '150px'}});
+var areaCbList = [];
+
+var btnRefreshArea = ui.Button({
+  label: '🔄 Обновить список слоев классификации',
+  style: {color: 'black', backgroundColor: '#ecf0f1', stretch: 'horizontal'},
+  onClick: function() {
+    areaScroll.clear(); areaCbList = [];
+    var layers = Map.layers();
+    var count = 0;
+    for (var i = 0; i < layers.length(); i++) {
+      var lyr = layers.get(i);
+      var name = lyr.getName();
+      // Chỉ lọc các layer có tiền tố phân loại hoặc trích xuất
+      if (name.indexOf('Classified') > -1 || name.indexOf('Extracted') > -1 || name.indexOf('Target') > -1) {
+        count++;
+        var cb = ui.Checkbox({label: name, value: false});
+        cb.eeImage = lyr.getEeObject();
+        cb.baseName = name;
+        areaCbList.push(cb); areaScroll.add(cb);
+      }
+    }
+    if(count === 0) areaScroll.add(ui.Label('Слои результатов классификации не найдены!', {color: 'red'}));
+  }
+});
+
+pnlAreaLayers.add(btnRefreshArea).add(areaScroll);
+pnl6C.add(pnlAreaLayers);
+
+// Tùy chọn đơn vị và xuất file
+var selUnit = ui.Select({items: ['m²', 'Hecta (ha)', 'km²'], value: 'Hecta (ha)', style: {width: '120px'}});
+var chkAreaExport = ui.Checkbox('Экспорт статистической таблицы CSV на Drive', false);
+pnl6C.add(ui.Panel([ui.Label('Единица измерения:'), selUnit, chkAreaExport], ui.Panel.Layout.Flow('horizontal')));
+
+// Dashboard hiển thị kết quả diện tích
+var pnlAreaDash = ui.Panel({style: {height: '180px', border: '1px solid #333', padding: '5px', backgroundColor: '#2c3e50', margin: '10px 0'}});
+var lblAreaRes = ui.Label('Нажмите кнопку расчета для просмотра результатов площади...', {whiteSpace: 'pre', color: '#ecf0f1', backgroundColor: '#2c3e50', fontFamily: 'monospace', fontSize: '11px'});
+pnlAreaDash.add(lblAreaRes);
+pnl6C.add(pnlAreaDash);
+
+var btnCalcArea = ui.Button({
+  label: '📐 РАССЧИТАТЬ ПЛОЩАДЬ ВЫБРАННЫХ СЛОЕВ',
+  style: {color: 'black', backgroundColor: '#2980b9', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var selected = [];
+    areaCbList.forEach(function(cb) { if(cb.getValue()) selected.push(cb); });
+    
+    if (selected.length === 0) return alert('Пожалуйста, выберите хотя бы 1 слой результатов!');
+    if (!global_ROI) return alert('Область ROI не определена (Модуль 1)!');
+
+    lblAreaRes.setValue('⏳ Вычисление фактической площади пикселей...\nПожалуйста, подождите...');
+    
+    var unit = selUnit.getValue();
+    var factor = (unit === 'Hecta (ha)') ? 10000 : (unit === 'km²' ? 1000000 : 1);
+    var unitLabel = (unit === 'Hecta (ha)') ? 'ha' : (unit === 'km²' ? 'km2' : 'm2');
+
+    var fullReport = "====== ОТЧЕТ О ПЛОЩАДИ ======\n";
+
+    // Duyệt qua từng layer được chọn
+    selected.forEach(function(item) {
+      var img = item.eeImage;
+      var name = item.baseName;
+
+      // Thuật toán: Tính diện tích pixel (m2) và gộp nhóm theo giá trị class
+      var areaImg = ee.Image.pixelArea().updateMask(img.mask());
+      var stats = areaImg.addBands(img).reduceRegion({
+        reducer: ee.Reducer.sum().group({groupField: 1, groupName: 'class'}),
+        geometry: global_ROI.geometry(),
+        scale: 10,
+        maxPixels: 1e13,
+        bestEffort: true,
+        tileScale: 8
+      });
+
+      stats.evaluate(function(result, err) {
+        if (err) {
+          fullReport += "❌ Ошибка слоя [" + name + "]: " + err + "\n";
+          lblAreaRes.setValue(fullReport);
+          return;
+        }
+
+        fullReport += "\n📂 Слой: " + name + "\n";
+        var groups = result.groups;
+        var exportData = [];
+
+        groups.forEach(function(g) {
+          var cId = g.class;
+          var areaVal = g.sum / factor;
+          
+          // Khớp tên lớp từ Class Manager (Module 5)
+          var cName = "Class_" + cId;
+          if (typeof classDict !== 'undefined') {
+             Object.keys(classDict).forEach(function(key) {
+              if (classDict[key].id == cId) cName = key;
+            });
+          }
+
+          fullReport += " • " + cName + ": " + areaVal.toLocaleString() + " " + unitLabel + "\n";
+          exportData.push(ee.Feature(null, { 'Class_Name': cName, 'Class_ID': cId, 'Area': areaVal, 'Unit': unitLabel }));
+        });
+
+        lblAreaRes.setValue(fullReport);
+
+        // Logic Xuất CSV lên Drive
+        if (chkAreaExport.getValue()) {
+          var taskName = 'Area_Stats_' + name.replace(/[^a-zA-Z0-9]/g, '_');
+          Export.table.toDrive({
+            collection: ee.FeatureCollection(exportData),
+            description: taskName,
+            folder: 'GEE_Area_Reports',
+            fileFormat: 'CSV'
+          });
+          addLog('🚀 Отправлена задача экспорта таблицы площади CSV: ' + taskName);
+        }
+      });
+    });
+  }
+});
+
+pnl6C.add(btnCalcArea);
+mod6.add(pnl6C);
+mainPanel.add(mod6);
+
+// =====================================================================
+// MODULE 6D: СОПОСТАВЛЕНИЕ РЕЗУЛЬТАТОВ И ПРОВЕРКА РАЗЛИЧИЙ (AGREEMENT ANALYSIS)
+// ==========================================
+var pnl6D = ui.Panel({style: {border: '1px solid #dcdde1', padding: '8px', margin: '5px 0', backgroundColor: '#fef9e7'}});
+mod6.add(pnl6D);
+pnl6D.add(ui.Label('6D. Сопоставление и проверка различий между моделями', {fontWeight: 'bold', fontSize: '12px', color: '#d35400'}));
+
+var lblCompareDesc = ui.Label('Сравнение 2 слоев классификации. (Совет: Рекомендуется загружать изображения, экспортированные из Asset, чтобы избежать переполнения RAM).', {fontSize: '11px', color: 'gray'});
+pnl6D.add(lblCompareDesc);
+
+var selLyrA = ui.Select({placeholder: 'Слой A (Эталон)...', style: {width: '180px'}});
+var selLyrB = ui.Select({placeholder: 'Слой B (Сравнение)...', style: {width: '180px'}});
+
+var btnRefreshCompare = ui.Button('🔄 Загрузить слой классификации', function() {
+  var layers = Map.layers(); var names = [];
+  for (var i = 0; i < layers.length(); i++) {
+    if (layers.get(i).getName().indexOf('Classified') > -1 || layers.get(i).getName().indexOf('Asset') > -1) {
+      names.push(layers.get(i).getName());
+    }
+  }
+  selLyrA.items().reset(names); selLyrB.items().reset(names);
+});
+
+pnl6D.add(ui.Panel([btnRefreshCompare, selLyrA, selLyrB], ui.Panel.Layout.Flow('horizontal')));
+
+var chkCompareExport = ui.Checkbox('Экспорт карты различий (Disagreement) на Drive', false);
+pnl6D.add(chkCompareExport);
+
+var btnRunCompare = ui.Button({
+  label: '🔍 ПОИСК ЗОН РАЗЛИЧИЙ (DISAGREEMENT)',
+  style: {color: 'black', backgroundColor: '#d35400', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var nameA = selLyrA.getValue();
+    var nameB = selLyrB.getValue();
+    if (!nameA || !nameB) return alert('Выберите 2 разных слоя!');
+
+    var imgA, imgB;
+    var layers = Map.layers();
+    for (var i = 0; i < layers.length(); i++) {
+      if (layers.get(i).getName() === nameA) imgA = layers.get(i).getEeObject().select(0);
+      if (layers.get(i).getName() === nameB) imgB = layers.get(i).getEeObject().select(0);
+    }
+
+    addLog('--- ВЫЧИСЛЕНИЕ СОПОСТАВЛЕНИЯ ---');
+    
+    // Tối ưu thuật toán tìm điểm khác biệt
+    var agreement = imgA.eq(imgB).rename('agreement');
+    var disagreement = imgA.neq(imgB).selfMask().rename('disagreement');
+
+    Map.addLayer(agreement.clip(global_ROI), {min: 0, max: 1, palette: ['white', 'black']}, 'Agreement_Map ('+nameA+' vs '+nameB+')', false);
+    Map.addLayer(disagreement.clip(global_ROI), {palette: ['#ff00ff']}, '⚠_DISAGREEMENT_ZONE', true);
+    
+    // Sử dụng tileScale: 16 để chia nhỏ khối tính toán, chống lỗi "User memory limit exceeded"
+    var stats = agreement.reduceRegion({
+      reducer: ee.Reducer.mean(), 
+      geometry: global_ROI.geometry(), 
+      scale: 10, 
+      maxPixels: 1e13,
+      tileScale: 16,
+      bestEffort: true
+    });
+
+    stats.evaluate(function(res) {
+      if (!res || typeof res.agreement === 'undefined' || res.agreement === null) {
+        return addLog('❌ Ошибка: Область сравнения пуста или нет общих пикселей.');
+      }
+      var percent = (res.agreement * 100).toFixed(2);
+      addLog('📊 Согласованность между [' + nameA + '] и [' + nameB + ']: ' + percent + '%');
+      addLog('💡 Розовая зона (Disagreement) — это места, где алгоритмы дают разные результаты.');
+    });
+
+    if (chkCompareExport.getValue()) {
+      var taskName = 'Disagreement_' + nameA.split('_')[1] + '_vs_' + nameB.split('_')[1] + '_' + new Date().getTime();
+      Export.image.toDrive({
+        image: disagreement.unmask(0).clip(global_ROI), 
+        description: taskName, 
+        folder: 'GEE_Analysis', 
+        scale: 10, 
+        region: global_ROI.geometry(),
+        maxPixels: 1e13
+      });
+      addLog('🚀 Отправлена задача экспорта карты различий на Drive: ' + taskName);
+    }
+  }
+});
+pnl6D.add(btnRunCompare);
+
+// =====================================================================
+// MODULE 7: ОЦЕНКА ТОЧНОСТИ (ACCURACY ASSESSMENT)
+// =====================================================================
+var mod7 = ui.Panel({style: {border: '1px solid #ccc', padding: '8px', margin: '5px 0', backgroundColor: '#f4faff'}});
+mod7.add(ui.Label('7. ОЦЕНКА ТОЧНОСТИ (VALIDATION)', {fontWeight: 'bold', color: '#2c3e50'}));
+
+var valDrawingTools = Map.drawingTools(); 
+var global_ValData = null;
+var valClassDict = {}; // Từ điển độc lập, chống crash chéo với Module 5
+
+// --- A. QUẢN LÝ LỚP KIỂM CHỨNG ---
+var pnlValClass = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#fff'}});
+pnlValClass.add(ui.Label('A. Сбор образцов и настройка проверочных классов', {fontWeight: 'bold', fontSize: '11px'}));
+
+var txtValAsset = ui.Textbox({placeholder: 'Введите ссылку на Asset (Обучающая или проверочная выборка)...', style: {stretch: 'horizontal'}});
+
+var btnLoadValMeta = ui.Button({
+  label: '📥 Загрузить СТРУКТУРУ КЛАССОВ (из обучающей)', style: {color: 'black', backgroundColor: '#bdc3c7'},
+  onClick: function() {
+    var path = txtValAsset.getValue();
+    if(!path) return alert('Введите ссылку на Asset!');
+    var fc = ee.FeatureCollection(path);
+    fc.evaluate(function(fCol, err) {
+      if(err || !fCol) return alert('Ошибка загрузки Asset!');
+      var groups = {};
+      fCol.features.forEach(function(feat) {
+        var p = feat.properties;
+        var cName = p.class_name.replace('Val_', ''); 
+        groups[cName] = {id: p.class_id, color: p.color};
+      });
+      
+      Object.keys(groups).forEach(function(name) {
+        var vName = 'Val_' + name;
+        if (!valClassDict[vName]) {
+          var layer = ui.Map.GeometryLayer({geometries: [], name: vName, color: groups[name].color});
+          valDrawingTools.layers().add(layer);
+          valClassDict[vName] = { id: groups[name].id, color: groups[name].color };
+        }
+      });
+      refreshValClassList();
+      addLog('✔️ Структура классов скопирована. Используйте инструмент Точка (Point) для создания новых проверочных образцов!');
+    });
+  }
+});
+
+var btnLoadValData = ui.Button({
+  label: '📥 Загрузить СТАРУЮ ПРОВЕРОЧНУЮ ВЫБОРКУ (Asset)', style: {color: 'black', backgroundColor: '#bdc3c7'},
+  onClick: function() {
+    var path = txtValAsset.getValue();
+    if(!path) return alert('Введите ссылку на Asset!');
+    var fc = ee.FeatureCollection(path);
+    fc.evaluate(function(fCol, err) {
+      if(err || !fCol) return alert('Ошибка загрузки Asset!');
+      var groups = {};
+      fCol.features.forEach(function(feat) {
+        var p = feat.properties;
+        var vName = p.class_name.indexOf('Val_') === 0 ? p.class_name : 'Val_' + p.class_name;
+        var cId = p.class_id || p.actual || 1;
+        var cColor = p.color || '#e74c3c';
+        
+        if (!groups[vName]) groups[vName] = { id: cId, color: cColor, geoms: [] };
+        if (feat.geometry) groups[vName].geoms.push(ee.Geometry(feat.geometry));
+      });
+      
+      Object.keys(groups).forEach(function(vName) {
+        var g = groups[vName];
+        var layer = ui.Map.GeometryLayer({geometries: g.geoms, name: vName, color: g.color});
+        valDrawingTools.layers().add(layer);
+        valClassDict[vName] = { id: g.id, color: g.color };
+      });
+      refreshValClassList();
+      global_ValData = fc;
+      addLog('✔️ Проверочная выборка восстановлена из Asset на карту!');
+    });
+  }
+});
+
+pnlValClass.add(txtValAsset);
+pnlValClass.add(ui.Panel([btnLoadValMeta, btnLoadValData], ui.Panel.Layout.Flow('horizontal')));
+
+var txtValClassName = ui.Textbox({placeholder: 'Имя класса...', style: {width: '100px'}});
+var txtValClassID = ui.Textbox({placeholder: 'ID...', value: '1', style: {width: '30px'}});
+var colorValClass = ui.Textbox({placeholder: 'Цвет (Hex)', value: '#3498db', style: {width: '70px'}});
+var btnAddValClass = ui.Button({label: '➕ Добавить класс', style: {color: 'black',backgroundColor: '#f39c12'}});
+
+pnlValClass.add(ui.Panel([ui.Label('Имя:'), txtValClassName, ui.Label('ID:'), txtValClassID, ui.Label('Цвет:'), colorValClass], ui.Panel.Layout.Flow('horizontal')));
+pnlValClass.add(btnAddValClass);
+
+var pnlValClassList = ui.Panel({style: {margin: '10px 0'}});
+pnlValClass.add(pnlValClassList);
+
+var pnlValDrawTools = ui.Panel([
+  ui.Button({label: '🛑 Остановить', onClick: function() { valDrawingTools.stop(); }}),
+  ui.Button({label: '📍 Точка (Point)', onClick: function() { valDrawingTools.setShape('point'); valDrawingTools.draw(); }}),
+  ui.Button({label: '🔶 Полигон', onClick: function() { valDrawingTools.setShape('polygon'); valDrawingTools.draw(); }})
+], ui.Panel.Layout.Flow('horizontal'));
+pnlValClass.add(pnlValDrawTools);
+
+function refreshValClassList() {
+  pnlValClassList.clear();
+  var layers = valDrawingTools.layers();
+  for (var i = 0; i < layers.length(); i++) {
+    var layer = layers.get(i);
+    var name = layer.getName();
+    
+    if (name.indexOf('Val_') !== 0) continue; // Chỉ xử lý layer Validation
+    
+    var color = layer.getColor() || '#000000';
+    if (!valClassDict[name]) valClassDict[name] = { id: Object.keys(valClassDict).length + 1, color: color };
+
+    var geoms = layer.geometries().length();
+    var colorBox = ui.Label(' ', {backgroundColor: valClassDict[name].color, padding: '8px 12px', border: '1px solid #333', margin: '0 8px 0 0'});
+    var infoLabel = ui.Label(name.replace('Val_', '') + ' (ID:' + valClassDict[name].id + ') | ' + geoms + ' образцов', {fontWeight: 'bold', margin: '4px 8px 0 0'});
+    var btnSelect = ui.Button({
+      label: '✏️ Выбрать', 
+      style: {margin: '0 4px', color: 'black', backgroundColor: '#ecf0f1'}, 
+      onClick: (function(lyr) { return function() { valDrawingTools.setSelected(lyr); }; })(layer)
+    });
+    var btnDelete = ui.Button({
+      label: '❌', 
+      style: {color: 'black', backgroundColor: '#e74c3c', margin: '0 4px'}, 
+      onClick: (function(lyr, n) { return function() { valDrawingTools.layers().remove(lyr); delete valClassDict[n]; refreshValClassList(); }; })(layer, name)
+    });
+    pnlValClassList.add(ui.Panel([colorBox, infoLabel, btnSelect, btnDelete], ui.Panel.Layout.Flow('horizontal'), {margin: '5px 0'}));
+  }
+}
+
+btnAddValClass.onClick(function() {
+  var baseName = txtValClassName.getValue();
+  if (!baseName) return alert('Введите имя класса!');
+  var name = 'Val_' + baseName;
+  var id = parseInt(txtValClassID.getValue());
+  var col = colorValClass.getValue();
+  if (valClassDict[name]) return alert('Этот класс уже существует!');
+  
+  var newLayer = ui.Map.GeometryLayer({geometries: [], name: name, color: col});
+  valDrawingTools.layers().add(newLayer);
+  valClassDict[name] = { id: id, color: col };
+  
+  txtValClassID.setValue(String(id + 1)); txtValClassName.setValue('');
+  refreshValClassList();
+});
+valDrawingTools.onDraw(refreshValClassList); valDrawingTools.onEdit(refreshValClassList); valDrawingTools.onErase(refreshValClassList);
+
+var btnLockVal = ui.Button({
+  label: '🔒 ЗАФИКСИРОВАТЬ ПРОВЕРОЧНУЮ ВЫБОРКУ', style: {color: 'black', backgroundColor: '#2980b9', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var layers = valDrawingTools.layers();
+    var features = [];
+    for (var i = 0; i < layers.length(); i++) {
+      var layer = layers.get(i);
+      var name = layer.getName();
+      if (name.indexOf('Val_') !== 0) continue;
+      
+      var cleanName = name.replace('Val_', '');
+      var id = valClassDict[name].id;
+      var color = valClassDict[name].color;
+      var geoms = layer.geometries();
+      
+      for (var j = 0; j < geoms.length(); j++) {
+        features.push(ee.Feature(geoms.get(j), {'actual': id, 'class_name': cleanName, 'color': color, 'class_id': id}));
+      }
+    }
+    if (features.length === 0) return alert('Нет проверочных образцов!');
+    global_ValData = ee.FeatureCollection(features);
+    addLog('✔️ Зафиксировано ' + features.length + ' проверочных точек (Validation).');
+  }
+});
+pnlValClass.add(btnLockVal);
+mod7.add(pnlValClass);
+
+// --- B. TÍNH TOÁN ĐỘ CHÍNH XÁC ---
+var pnlAccCalc = ui.Panel({style: {border: '1px solid #dcdde1', padding: '5px', backgroundColor: '#fff', margin: '5px 0'}});
+pnlAccCalc.add(ui.Label('B. Вычисление точности', {fontWeight: 'bold', fontSize: '11px'}));
+
+var selAccLayer = ui.Select({placeholder: 'Выберите слой классификации...'});
+var btnRefreshAcc = ui.Button('🔄 Обновить слой', function() {
+  var names = [];
+  for (var i = 0; i < Map.layers().length(); i++) {
+    var n = Map.layers().get(i).getName();
+    if(n.indexOf('Classified') > -1 || n.indexOf('Asset') > -1) names.push(n);
+  }
+  selAccLayer.items().reset(names);
+});
+
+var chkAccExport = ui.Checkbox('Экспорт отчета (CSV) на Drive', false);
+var pnlAccRes = ui.Panel({style: {height: '250px', border: '1px solid #333', backgroundColor: '#1e272e', padding: '5px'}});
+var lblAccRes = ui.Label('Результаты оценки...', {whiteSpace: 'pre', color: '#00ff00', fontFamily: 'monospace', fontSize: '10px', backgroundColor: '#1e272e'});
+pnlAccRes.add(lblAccRes);
+
+var btnRunAcc = ui.Button({
+  label: '📊 ЗАПУСТИТЬ ОЦЕНКУ (ACCURACY REPORT)',
+  style: {color: 'black', backgroundColor: '#c0392b', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    var lyrName = selAccLayer.getValue();
+    if (!lyrName || !global_ValData) return alert('Отсутствует слой или проверочные точки!');
+    
+    var classified = null;
+    for (var i = 0; i < Map.layers().length(); i++) {
+      if(Map.layers().get(i).getName() === lyrName) classified = Map.layers().get(i).getEeObject().select(0);
+    }
+    
+    addLog('--- ВЫЧИСЛЕНИЕ ТОЧНОСТИ ---');
+
+    // 1. ÉP KIỂU DỮ LIỆU & BẪY LỖI THIẾU CỘT THÔNG MINH
+    var safeValData = global_ValData.map(function(f) {
+      var hasActual = f.propertyNames().contains('actual');
+      var hasClassId = f.propertyNames().contains('class_id');
+      
+      var val = ee.Algorithms.If(
+        hasActual, 
+        f.get('actual'), 
+        ee.Algorithms.If(hasClassId, f.get('class_id'), 1)
+      );
+      
+      return f.set('actual', ee.Number(val).toInt());
+    });
+    
+    // 2. TRÍCH XUẤT PIXEL: sampleRegions sẽ đè đa giác lên ảnh và tự động băm thành các pixels
+    var validated = classified.sampleRegions({
+      collection: safeValData, 
+      properties: ['actual'], 
+      scale: 10, 
+      tileScale: 16
+    });
+
+    // 3. ĐẾM SỐ PIXEL THỰC TẾ & TÍNH MA TRẬN LỖI
+    validated.size().evaluate(function(sz, errSize) {
+      if (errSize) return lblAccRes.setValue('❌ Ошибка памяти при подсчете пикселей: ' + errSize);
+      if (sz === 0) {
+        lblAccRes.setValue('❌ Ошибка: Количество пикселей = 0. Причина: Проверочные полигоны находятся вне области изображения или попали в замаскированную облачную зону.');
+        return;
+      }
+      
+      addLog('🎯 Система разбила полигоны на ' + sz + ' независимых пикселей для проверки.');
+      
+      var errorMatrix = validated.errorMatrix('actual', 'classification');
+      
+      errorMatrix.evaluate(function(matrix, errMat) {
+        if(errMat) return lblAccRes.setValue('❌ Ошибка матрицы: ' + errMat);
+        
+        var oa = ee.Number(validated.errorMatrix('actual', 'classification').accuracy());
+        var kappa = ee.Number(validated.errorMatrix('actual', 'classification').kappa());
+        var producers = validated.errorMatrix('actual', 'classification').producersAccuracy();
+        var consumers = validated.errorMatrix('actual', 'classification').consumersAccuracy();
+        
+        ee.Dictionary({oa: oa, kappa: kappa, pa: producers, ua: consumers}).evaluate(function(res) {
+          var out = "====== ОТЧЕТ О ТОЧНОСТИ ======\n";
+          out += "Слой: " + lyrName + "\n";
+          out += "Всего проверено пикселей: " + sz + "\n";
+          out += "Общая точность (Overall Accuracy): " + (res.oa * 100).toFixed(2) + "%\n";
+          out += "Коэффициент Каппа: " + res.kappa.toFixed(4) + "\n\n";
+          
+          out += "МАТРИЦА ОШИБОК (CONFUSION MATRIX):\n";
+          matrix.forEach(function(row) { out += " [" + row.join(", ") + "]\n"; });
+          
+          out += "\nСТАТИСТИКА КЛАССОВ (PA / UA):\n";
+          
+          var exportData = [
+            ee.Feature(null, {'Metric': 'Layer Name', 'Value': lyrName}),
+            ee.Feature(null, {'Metric': 'Total Pixels Evaluated', 'Value': sz}),
+            ee.Feature(null, {'Metric': 'Overall Accuracy (%)', 'Value': res.oa * 100}),
+            ee.Feature(null, {'Metric': 'Kappa', 'Value': res.kappa})
+          ];
+
+          // SỬA LỖI MA TRẬN 1xN của User Accuracy
+          res.pa.forEach(function(p, i) {
+            var paVal = (p && p[0] != null) ? p[0] * 100 : 0;
+            var uaVal = (res.ua && res.ua[0] && res.ua[0][i] != null) ? res.ua[0][i] * 100 : 0;
+            
+            out += " Класс ID " + i + ": PA=" + paVal.toFixed(1) + "%, UA=" + uaVal.toFixed(1) + "%\n";
+            
+            exportData.push(ee.Feature(null, {'Metric': 'Class ' + i + ' PA (%)', 'Value': paVal}));
+            exportData.push(ee.Feature(null, {'Metric': 'Class ' + i + ' UA (%)', 'Value': uaVal}));
+          });
+          
+          lblAccRes.setValue(out);
+          addLog('✔️ Отчет о точности успешно вычислен.');
+
+          if (chkAccExport.getValue()) {
+            var taskName = 'Accuracy_Report_' + new Date().getTime();
+            Export.table.toDrive({
+              collection: ee.FeatureCollection(exportData),
+              description: taskName,
+              folder: 'GEE_Reports',
+              fileFormat: 'CSV'
+            });
+            addLog('🚀 Отправлена задача экспорта отчета CSV на Drive: ' + taskName);
+          }
+        });
+      });
+    });
+  }
+});
+
+pnlAccCalc.add(ui.Panel([btnRefreshAcc, selAccLayer], ui.Panel.Layout.Flow('horizontal')));
+pnlAccCalc.add(chkAccExport).add(btnRunAcc);
+mod7.add(pnlAccCalc).add(pnlAccRes);
+
+var btnExportVal = ui.Button({
+  label: '📤 Экспорт проверочной выборки в Asset', style: {stretch: 'horizontal'},
+  onClick: function() {
+    if(!global_ValData) return alert('Сначала зафиксируйте выборку!');
+    var name = 'Validation_Points_' + new Date().getTime();
+    Export.table.toAsset({collection: global_ValData, description: name, assetId: name});
+    addLog('🚀 Экспорт точек валидации: ' + name);
+  }
+});
+mod7.add(btnExportVal);
+mainPanel.add(mod7);
+// =====================================================================
+// МОДУЛЬ 8: АВТОМАТИЗИРОВАННАЯ КЛАССИФИКАЦИЯ (ML CLASSIFICATION & AUTOMATION)
+// =====================================================================
+var mod8 = ui.Panel({style: {border: '1px solid #2c3e50', padding: '10px', margin: '10px 0', backgroundColor: '#f8f9fa'}});
+mod8.add(ui.Label('8. КЛАССИФИКАЦИЯ МАШИННОГО ОБУЧЕНИЯ (GEO-AI)', {fontWeight: 'bold', fontSize: '14px', color: '#2c3e50'}));
+
+// --- 1. TÙY CHỌN DỮ LIỆU HUẤN LUYỆN (TỰ ĐỘNG HÓA/TÁI SỬ DỤNG) ---
+var pnlTrainData = ui.Panel({style: {backgroundColor: '#ecf0f1', padding: '5px', border: '1px dashed #7f8c8d'}});
+pnlTrainData.add(ui.Label('База эталонных данных (Training Data):', {fontWeight: 'bold', fontSize: '12px'}));
+
+// ĐÃ SỬA LỖI: Thay ui.Radio bằng ui.Select (Dropdown)
+var selTrainSource = ui.Select({
+  items: ['Использовать геометрию на карте (Draw Polygons)', 'Загрузить готовый эталон (Asset ID)'], 
+  value: 'Использовать геометрию на карте (Draw Polygons)',
+  style: {stretch: 'horizontal'}
+});
+
+var txtAssetTrain = ui.Textbox({placeholder: 'Например: projects/ee-your-name/assets/My_Training_Points', style: {stretch: 'horizontal', shown: false}});
+
+selTrainSource.onChange(function(val) {
+  txtAssetTrain.style().set('shown', val === 'Загрузить готовый эталон (Asset ID)');
+});
+
+pnlTrainData.add(selTrainSource);
+pnlTrainData.add(txtAssetTrain);
+mod8.add(pnlTrainData);
+
+// --- 2. THAM SỐ MÔ HÌNH VÀ HIỂN THỊ ---
+var selClassifier = ui.Select({
+  items: ['Random Forest (RF)', 'Support Vector Machine (SVM)', 'CART'], 
+  value: 'Random Forest (RF)', style: {stretch: 'horizontal'}
+});
+var txtTrees = ui.Textbox({placeholder: 'Кол-во деревьев (для RF)', value: '100', style: {width: '150px'}});
+var txtClassProperty = ui.Textbox({value: 'class', style: {width: '100px'}}); 
+
+var chkShowClassLayer = ui.Checkbox('👁️ Отображать результат на карте (Вкл/Выкл слои)', true);
+var chkExportTrain = ui.Checkbox('💾 Экспортировать эти обучающие данные в Asset (для будущего использования)', false);
+
+mod8.add(ui.Label('Алгоритм:', {fontSize: '11px'}));
+mod8.add(ui.Panel([selClassifier, txtTrees], ui.Panel.Layout.Flow('horizontal')));
+mod8.add(ui.Panel([ui.Label('Поле класса:', {fontSize: '11px'}), txtClassProperty], ui.Panel.Layout.Flow('horizontal')));
+mod8.add(chkShowClassLayer);
+mod8.add(chkExportTrain);
+
+// --- 3. HÀM CHẠY PHÂN LOẠI (BỌC THÉP CHỐNG LỖI) ---
+var btnRunClassify = ui.Button({
+  label: '🤖 ЗАПУСТИТЬ КЛАССИФИКАЦИЮ',
+  style: {color: 'white', backgroundColor: '#2980b9', stretch: 'horizontal', fontWeight: 'bold'},
+  onClick: function() {
+    if (!global_FinalFeatureImage || !global_ROI) {
+      return alert('ОШИБКА: Изображение или ROI не готовы! Сначала выполните Шаг 3.');
+    }
+
+    addLog('--- СТАРТ КЛАССИФИКАЦИИ ---');
+    var classProp = txtClassProperty.getValue();
+    var bandsToClassify = global_FinalFeatureImage.bandNames(); 
+    var trainingData;
+
+    // Sử dụng biến selTrainSource đã sửa
+    if (selTrainSource.getValue() === 'Загрузить готовый эталон (Asset ID)') {
+      var assetId = txtAssetTrain.getValue();
+      if (!assetId) return alert('Введите Asset ID обучающей выборки!');
+      
+      try {
+        trainingData = ee.FeatureCollection(assetId);
+        addLog('✔️ Загружен внешний эталон: ' + assetId);
+      } catch(e) {
+        return alert('ОШИБКА Asset: Невозможно загрузить FeatureCollection. Проверьте ID.');
+      }
+    } else {
+      var drawnFeatures = [];
+      Map.drawingTools().layers().forEach(function(layer) {
+        var fc = layer.getEeObject();
+        drawnFeatures.push(fc);
+      });
+      
+      if (drawnFeatures.length === 0) return alert('ОШИБКА: Нет полигонов на карте!');
+      
+      var mergedPolygons = ee.FeatureCollection(drawnFeatures).flatten();
+      
+      addLog('⏳ Извлечение пикселей под полигонами (Sampling)...');
+      trainingData = global_FinalFeatureImage.sampleRegions({
+        collection: mergedPolygons,
+        properties: [classProp],
+        scale: 10,
+        tileScale: 16,
+        geometries: true 
+      }).filter(ee.Filter.notNull(bandsToClassify)); 
+    }
+
+    bandsToClassify.evaluate(function(bNames, err) {
+      if(err) return addLog('❌ Ошибка чтения каналов!');
+      
+      var classifier;
+      var algo = selClassifier.getValue();
+      if (algo.indexOf('Random Forest') > -1) {
+        classifier = ee.Classifier.smileRandomForest(parseInt(txtTrees.getValue())).train({
+          features: trainingData, classProperty: classProp, inputProperties: bNames
+        });
+      } else if (algo.indexOf('SVM') > -1) {
+        classifier = ee.Classifier.libsvm().train(trainingData, classProp, bNames);
+      } else {
+        classifier = ee.Classifier.smileCart().train(trainingData, classProp, bNames);
+      }
+
+      addLog('⏳ Классификация изображения...');
+      var classifiedImg = global_FinalFeatureImage.classify(classifier);
+
+      var classPalette = ['#e74c3c', '#2ecc71', '#3498db', '#f1c40f', '#9b59b6', '#e67e22', '#1abc9c'];
+      
+      var isShown = chkShowClassLayer.getValue();
+      Map.addLayer(classifiedImg.clip(global_ROI.geometry()), {min: 0, max: 6, palette: classPalette}, 'Classified_Map', isShown);
+      addLog('✔️ Классификация завершена! Слой ' + (isShown ? 'ДОБАВЛЕН' : 'СКРЫТ') + ' на карте.');
+
+      var ts = new Date().toISOString().replace(/[:T-]/g, '').slice(0,12); 
+      var exportName = 'Classified_' + algo.split(' ')[0] + '_' + ts;
+
+      Export.image.toDrive({
+        image: classifiedImg, description: exportName, folder: 'GEE_Classification',
+        scale: 10, region: global_ROI.geometry(), maxPixels: 1e13
+      });
+      addLog('🚀 Экспорт карты создан: ' + exportName);
+
+      if (chkExportTrain.getValue() && selTrainSource.getValue().indexOf('Draw') > -1) {
+        var trainExportName = 'TrainingSamples_' + ts;
+        Export.table.toAsset({
+          collection: trainingData, description: trainExportName, assetId: trainExportName
+        });
+        addLog('💾 Сформирована задача экспорта эталонов (Training) в Asset!');
+      }
+    });
+  }
+});
+
+mod8.add(btnRunClassify);
+mainPanel.add(mod8);
